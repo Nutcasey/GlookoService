@@ -183,9 +183,8 @@ public extension GlookoClient {
             let result = try await put(resource: resource, records: records)
             try Task.checkCancellation()
             if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
-            guard (200..<300).contains(result.status) else {
-                throw GlookoError.requestRejected(String(format: LocalizedString("Glooko refused the carb entry (HTTP %ld)", comment: "Glooko error: a carb entry was refused. The parameter is the HTTP status code."), result.status))
-            }
+            if let unavailable = Self.unavailable(result.status) { throw unavailable }
+            guard (200..<300).contains(result.status) else { throw GlookoError.carbsRefused(status: result.status) }
             if let serverDate = result.serverDate {
                 // The cursor is server update time, not the food's clinical timestamp. Include the whole
                 // request and clock skew; each retry upserts again before looking for its current rows.

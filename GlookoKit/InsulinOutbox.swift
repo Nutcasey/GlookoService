@@ -376,6 +376,7 @@ public extension GlookoClient {
         let result = try await put(resource: "insulins", records: entries.map { GlookoRecords.deliveredInsulin($0, timeZone: timeZone) })
         try Task.checkCancellation()
         if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
+        if let unavailable = Self.unavailable(result.status) { throw unavailable }
         guard (200..<300).contains(result.status) else {
             GlookoLog.error("insulin", "Glooko refused \(entries.count) entries (HTTP \(result.status))")
             throw GlookoError.entriesRefused(status: result.status, detail: Self.redact(result.text.prefix(300)))

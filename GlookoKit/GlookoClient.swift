@@ -10,11 +10,12 @@ public enum GlookoRegion: String, CaseIterable, Codable, Sendable {
 
     /// Europe keeps the hosts the service has always used. The other regions follow the same pattern.
     public var servers: GlookoClient.Region {
+        let app = "\(rawValue).patient-api.glooko.com"
         switch self {
-        case .europe: return .init(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"], dataHost: "eu.api.glooko.com", id: self)
+        case .europe: return .init(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"], dataHost: "eu.api.glooko.com", id: self, appHost: app)
         default:
             let host = "\(rawValue).api.glooko.com"
-            return .init(signInHosts: [host], dataHost: host, id: self)
+            return .init(signInHosts: [host], dataHost: host, id: self, appHost: app)
         }
     }
 
@@ -59,8 +60,10 @@ public final class GlookoClient: @unchecked Sendable {
         public var id: GlookoRegion?
         /// Answers which region an email's account is in. It isn't region-specific.
         public var lookupHost: String
-        public init(signInHosts: [String], dataHost: String, id: GlookoRegion? = nil, lookupHost: String = "global.api.glooko.com") {
-            self.signInHosts = signInHosts; self.dataHost = dataHost; self.id = id; self.lookupHost = lookupHost
+        /// The host Glooko's phone app writes to. A write the data host fails with a server error is tried here too.
+        public var appHost: String?
+        public init(signInHosts: [String], dataHost: String, id: GlookoRegion? = nil, lookupHost: String = "global.api.glooko.com", appHost: String? = nil) {
+            self.signInHosts = signInHosts; self.dataHost = dataHost; self.id = id; self.lookupHost = lookupHost; self.appHost = appHost
         }
         public static let eu = Region(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"],
                                       dataHost: "eu.patient-api.glooko.com", id: .europe)
@@ -211,7 +214,28 @@ public final class GlookoClient: @unchecked Sendable {
         let resourceKey = try Self.resourceKey(resource)
         let key = key ?? resourceKey
         let body = try JSONSerialization.data(withJSONObject: [key: records])
-        return try await send("PUT", host: host ?? region.dataHost, path: "/api/v2/\(resource)", body: body, authenticated: true)
+        let first = try await send("PUT", host: host ?? region.dataHost, path: "/api/v2/\(resource)", body: body, authenticated: true)
+        guard host == nil, (500..<600).contains(first.status), let appHost = region.appHost, appHost != region.dataHost else { return first }
+        // Writes are upserts keyed on our own GUIDs, so sending the same records twice can't duplicate them.
+        // Only success counts: anything else leaves the data host's answer standing.
+        GlookoLog.error("HTTP", "\(region.dataHost) failed PUT /api/v2/\(resource) with HTTP \(first.status); trying \(appHost)")
+        do {
+            let second = try await send("PUT", host: appHost, path: "/api/v2/\(resource)", body: body, authenticated: true)
+            if (200..<300).contains(second.status) {
+                GlookoLog.info("HTTP", "\(appHost) accepted PUT /api/v2/\(resource)")
+                return second
+            }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            GlookoLog.error("HTTP", "\(appHost) couldn't be reached: \((error as NSError).domain) \((error as NSError).code)")
+        }
+        return first
+    }
+
+    /// Statuses that say Glooko isn't taking anything at the moment, so no single record is to blame.
+    static func unavailable(_ status: Int) -> GlookoError? {
+        guard [408, 429, 502, 503, 504].contains(status) else { return nil }
+        return .requestRejected(String(format: LocalizedString("Glooko isn't available at the moment (HTTP %ld). Loop will try again.", comment: "Glooko error: the server is busy or down. The parameter is the HTTP status code."), status))
     }
 
     public func send(_ method: String, host: String, path: String, body: Data?, authenticated: Bool,
@@ -347,7 +371,7 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, @unchecke
 
 public enum GlookoError: Error, CustomStringConvertible {
     case signInFailed([String]), twoFactorRequired, notSignedIn, badURL(String), invalidResource, invalidResponse
-    case authenticationRequired(Int), requestRejected(String), entriesRefused(status: Int, detail: String)
+    case authenticationRequired(Int), requestRejected(String), entriesRefused(status: Int, detail: String), carbsRefused(status: Int)
     /// Glooko refused the email and password, or the account. `glookoSays` is Glooko's own message, with the
     /// email and password taken out.
     case credentialRejected(Int, region: GlookoRegion?, glookoSays: String?)
@@ -367,6 +391,7 @@ public enum GlookoError: Error, CustomStringConvertible {
         case .listedInAnotherRegion(let tried, let listed):
             return String(format: LocalizedString("Glooko's %1$@ servers didn't accept this email and password. Glooko's records suggest the account is in the %2$@ region. Choose that region and sign in again.", comment: "Glooko error: the account may be in another region. The parameters are the region tried and the region Glooko suggests."), tried.localizedName, listed.localizedName)
         case .requestRejected(let reason): return reason
+        case .carbsRefused(let status): return String(format: LocalizedString("Glooko refused the carb entry (HTTP %ld)", comment: "Glooko error: a carb entry was refused. The parameter is the HTTP status code."), status)
         case .entriesRefused(let status, let detail): return String(format: LocalizedString("Glooko refused the insulin entries (HTTP %1$ld): %2$@", comment: "Glooko error: insulin refused. The parameters are the HTTP status code and Glooko's reason."), status, detail)
         }
     }

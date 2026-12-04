@@ -243,7 +243,7 @@ Loop stores every alert, and other services such as Tidepool may upload them, so
 | Alert | When | Level |
 |---|---|---|
 | **Sign in to Glooko** | The Glooko session needs you to sign in again | Time sensitive, like Tidepool's sign-in alert |
-| **Glooko is refusing some data** | Glooko still refuses some insulin entries or glucose readings after its hourly retry, about two hours after the first refusal | Active, so it waits out Focus modes |
+| **Glooko is refusing some data** | Glooko still refuses some insulin entries, carb entries or glucose readings after a retry, about two hours after the first refusal | Active, so it waits out Focus modes |
 | **Nothing sent to Glooko for a day** | Data has been waiting, or storage won't load, and nothing has reached Glooko for 24 hours | Active |
 
 Everything else shows only in the status screen. A stream that has waited over an hour says *Waiting to send since…* or *Glooko hasn't shown everything sent since…*, and the header reads **Sending is delayed**. Waiting for Loop's history, or for a pump, is shown in grey. Nothing is lost in any of these cases.
@@ -283,7 +283,11 @@ The service saves each change from Loop before acknowledging it. Nothing is lost
 
 **Carbs** have their own queue and retries. An edit updates the same food entry, and a deletion soft-deletes it. A failed carb upload retries without needing another change in Loop.
 
-If Glooko refuses a batch of insulin entries, the batch is split until the refused entry is alone. The rest are sent, and that entry is named in **Recent activity**, kept on the phone and tried again every hour, or when you tap **Send now**.
+If Glooko refuses a batch of insulin or carb entries, the batch is split until the refused entry is alone. The rest are sent, and that entry is named in **Recent activity**, kept on the phone and tried again every hour (a carb entry first after 30 seconds), or when you tap **Send now**. Refused entries go behind everything not yet tried, so they can't keep newer ones waiting.
+
+Boluses and basal hours are sent separately. If Glooko refuses three of one kind in a row and accepts none, that kind waits for the next send and the status screen says so, while the other kind, carbs and glucose carry on.
+
+If the data host fails an insulin or carb write with a server error (HTTP 5xx), the same records are sent to the host Glooko's phone app writes to, `<region>.patient-api.glooko.com`. Writes are keyed on the entry's ID, so this can't create a copy. HTTP 408, 429, 502, 503 and 504 mean Glooko is busy or down: no entry is blamed and the queue waits.
 
 Basal hours from 7 November 2026 19:00 UTC have an ID that includes a hash of the Glooko account. Earlier hours used an ID every account shared, and they keep it so that nothing already in Glooko is sent twice. If Glooko refuses a basal hour on the shared ID and doesn't hold it, that hour moves to the account's own ID.
 
@@ -376,6 +380,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | Sign-in refused | The error quotes Glooko's own reason and says what to do. **Open my.glooko.com** (or your region's site) checks the email and password on Glooko's website, where you can reset the password. If the website accepts them but Loop doesn't, tap **Share sign-in log** |
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
+| **Glooko is refusing boluses** or **carb entries (HTTP 500)** | Glooko's server failed every one tried, on both hosts. They're kept and retried. Share the diagnostics log |
 | Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |
 | That note appeared although your pump is real, such as a Medtrum | Update Loop, then delete the Glooko service, choose **Delete and keep local history** and add it again. Loop sends its history again, and insulin it still holds from your reporting start is sent without duplicating what's already in Glooko |
 | **Pump: Waiting for a pump** after relaunch | Check the host integration's restored-device snapshot. Don't disguise the source by changing a manufacturer string |
@@ -421,7 +426,7 @@ Neither option touches data in Glooko or Loop's own records. Turning off **Send 
 - **Glucose CSV:** times are to the minute. Corrections, and repeated clock minutes with different offsets, can't be represented safely, so those readings are skipped and recorded rather than blocking the page. Values are sent to 0.01 mg/dL, and the originals stay in local storage.
 - **Glucose source label:** glucose shows as Abbott/CSV in Glooko, even for Dexcom. No route that keeps the native source has been found: the patient API's CGM PUT route returned "Not available".
 - **Not uploaded:** meal descriptions, insulin concentrations and catalogue medication links.
-- **Regions:** each region's hosts are the ones Glooko's own web app for that region uses (`<region>.api.glooko.com`). Only Europe has been tested with a real account. United States, Canada and Germany and France sign-in and sending haven't been tested with real accounts yet.
+- **Regions:** each region's hosts are the ones Glooko's own web app for that region uses (`<region>.api.glooko.com`), with `<region>.patient-api.glooko.com` tried when an insulin or carb write fails with a server error. Only Europe has been tested with a real account. United States, Canada and Germany and France sign-in and sending haven't been tested with real accounts yet.
 - **Not supported:** two-step sign-in and a supported public OAuth write route.
 
 Earlier versions sent insulin through a virtual Omnipod pump-file route. **The current service doesn't use that route,** and its file encoder, ingestion checks and repair code have been removed. What remains (`PumpHistoryLog`, `LegacyPumpHistory.swift`) only decodes old stored history so existing installations can migrate:

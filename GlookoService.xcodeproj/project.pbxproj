@@ -34,6 +34,7 @@
 		C2EF8412E30C8339F9D3A2E9 /* GlookoServiceKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 3D0F3BDEDB49D12884F88E08 /* GlookoServiceKit.framework */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		FACD6C595D84922321335C83 /* GlucoseOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AB843BBE2A0DE5DC6B5B717 /* GlucoseOutbox.swift */; };
 		C92B1F02FC94DC38599E4EE8 /* InsulinOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6E563E268B7B52659C44303 /* InsulinOutbox.swift */; };
+		A17E5D0C4B2F9E6D8C3B1A02 /* RefusedEntries.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17E5D0C4B2F9E6D8C3B1A01 /* RefusedEntries.swift */; };
 		C9B628A9C4B5B7159C4BC953 /* PumpHistoryLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96C9531BA7197B9BEA854487 /* PumpHistoryLog.swift */; };
 		D5ABF0F9C06A7465FC8165E5 /* LoopKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4B7525F927564C2D84B0BCBA /* LoopKit.framework */; };
 		D68D68B81D456B7923772C2F /* LegacyPumpHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66DD61AC3ADCCB2555C03457 /* LegacyPumpHistory.swift */; };
@@ -144,6 +145,7 @@
 		E0A61A29622C7D2B0AE2FABC /* HistoryRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryRepository.swift; sourceTree = "<group>"; };
 		8AB843BBE2A0DE5DC6B5B717 /* GlucoseOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlucoseOutbox.swift; sourceTree = "<group>"; };
 		F6E563E268B7B52659C44303 /* InsulinOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsulinOutbox.swift; sourceTree = "<group>"; };
+		A17E5D0C4B2F9E6D8C3B1A01 /* RefusedEntries.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RefusedEntries.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -210,6 +212,7 @@
 				03409173E592B661BC461774 /* TherapySettings.swift */,
 				8AB843BBE2A0DE5DC6B5B717 /* GlucoseOutbox.swift */,
 				F6E563E268B7B52659C44303 /* InsulinOutbox.swift */,
+				A17E5D0C4B2F9E6D8C3B1A01 /* RefusedEntries.swift */,
 				66DD61AC3ADCCB2555C03457 /* LegacyPumpHistory.swift */,
 				96C9531BA7197B9BEA854487 /* PumpHistoryLog.swift */,
 				6DA8AC0BCA3CB800D9AD3C81 /* Records.swift */,
@@ -513,6 +516,7 @@
 				6FA3248B72BBEFE19383654D /* TherapySettings.swift in Sources */,
 				FACD6C595D84922321335C83 /* GlucoseOutbox.swift in Sources */,
 				C92B1F02FC94DC38599E4EE8 /* InsulinOutbox.swift in Sources */,
+				A17E5D0C4B2F9E6D8C3B1A02 /* RefusedEntries.swift in Sources */,
 				D68D68B81D456B7923772C2F /* LegacyPumpHistory.swift in Sources */,
 				C9B628A9C4B5B7159C4BC953 /* PumpHistoryLog.swift in Sources */,
 				B640E4795B21F015134E4296 /* Records.swift in Sources */,

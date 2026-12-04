@@ -51,10 +51,10 @@ final class ServiceUploadTests: XCTestCase {
         return service
     }
 
-    private func carb(_ grams: Double, version: Int = 1, operation: LoopKit.Operation = .create, fromLoop: Bool = true) -> SyncCarbObject {
+    private func carb(_ grams: Double, version: Int = 1, operation: LoopKit.Operation = .create, fromLoop: Bool = true, id: String = "carb") -> SyncCarbObject {
         SyncCarbObject(absorptionTime: nil, createdByCurrentApp: fromLoop, foodType: nil, grams: grams,
                        startDate: start, uuid: nil, provenanceIdentifier: fromLoop ? "offline.loop" : "com.example.foodlog",
-                       syncIdentifier: fromLoop ? "carb" : "other-app-carb",
+                       syncIdentifier: fromLoop ? id : "other-app-carb",
                        syncVersion: version, userCreatedDate: nil, userUpdatedDate: nil, userDeletedDate: nil,
                        operation: operation, addedDate: nil, supercededDate: nil)
     }
@@ -545,6 +545,77 @@ final class ServiceUploadTests: XCTestCase {
         XCTAssertEqual(OfflineGlooko.foodGrams, 20)
     }
 
+    func testBolusesGlookoRefusesDontHoldUpBasalHours() async throws {
+        start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 3600) * 3600 - 10800)
+        let service = try await signedIn(historyStart: start)
+        try await service.uploadSettingsData([completeSettings(insulinType: .novolog)])
+        try await service.uploadSettingsData([])
+        OfflineGlooko.refuseInsulin(type: "bolus")
+        // Twenty boluses, all older than the basal hour that has to get past them.
+        var doses = (1...20).map { index in
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(TimeInterval(index) * 60), value: 0.1, unit: .units,
+                      deliveredUnits: 0.1, syncIdentifier: "bolus-\(index)")
+        }
+        doses.append(DoseEntry(type: .tempBasal, startDate: start.addingTimeInterval(3600), endDate: start.addingTimeInterval(7200),
+                               value: 1, unit: .unitsPerHour, deliveredUnits: 1, syncIdentifier: "basal-1"))
+        try await service.uploadDoseData(created: doses, deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        func count(_ type: String) -> Int { OfflineGlooko.insulinRecords.filter { $0["insulinType"] as? String == type }.count }
+        try await eventually(timeout: 15) { count("basal") == 1 }
+        try await eventually(timeout: 15) { service.status.lastError?.contains("refusing boluses (HTTP 500)") == true }
+        XCTAssertEqual(count("bolus"), 0)
+
+        OfflineGlooko.refuseInsulin(type: nil)
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { count("bolus") == 20 && service.status.lastError == nil }
+    }
+
+    func testACarbEntryGlookoRefusesDoesntStopTheRest() async throws {
+        let service = try await signedIn()
+        OfflineGlooko.refuseFoods(grams: 13)
+        let carbs = [11.0, 12, 13, 14, 15].map { carb($0, id: "carb-\(Int($0))") }
+        try await service.uploadCarbData(created: carbs, updated: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { OfflineGlooko.storedGrams == [11, 12, 14, 15] }
+        try await eventually { service.status.carbError?.contains("Glooko refused 1 carb entry.") == true }
+        XCTAssertEqual(service.summary.pendingCarbs, 1)
+
+        OfflineGlooko.refuseFoods(grams: nil)
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { OfflineGlooko.storedGrams == [11, 12, 13, 14, 15] && service.status.carbError == nil }
+    }
+
+    func testAWriteTheDataHostFailsIsAcceptedByTheAppHost() async throws {
+        let service = try await signedIn()
+        OfflineGlooko.failWrites(on: "eu.api.glooko.com", status: 500)
+        try await stage(carb(20), in: service)
+        try await eventually { service.summary.pendingCarbs == 0 }
+        XCTAssertNil(service.status.carbError)
+        XCTAssertTrue(OfflineGlooko.requestHosts.contains("eu.patient-api.glooko.com"))
+    }
+
+    func testGlookoBeingUnavailableBlamesNoEntry() async throws {
+        start = Date().addingTimeInterval(-10800)
+        let service = try await signedIn(historyStart: start)
+        try await service.uploadSettingsData([completeSettings(insulinType: .novolog)])
+        try await service.uploadSettingsData([])
+        OfflineGlooko.failWrites(on: nil, status: 503)
+        let doses = (1...6).map { index in
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(TimeInterval(index) * 60), value: 0.1, unit: .units,
+                      deliveredUnits: 0.1, syncIdentifier: "bolus-\(index)")
+        }
+        try await service.uploadDoseData(created: doses, deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually { service.status.lastError?.contains("isn't available at the moment (HTTP 503)") == true }
+        XCTAssertFalse(service.diagnostics.state.events.contains { $0.message.hasPrefix("Glooko refused") })
+
+        OfflineGlooko.failWrites(on: nil, status: nil)
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { OfflineGlooko.insulinRecords.count == 6 && service.status.lastError == nil }
+    }
+
     func testUploadNowRetriesCarbsEvenWithoutAnEligiblePump() async throws {
         let service = try await signedIn()
         OfflineGlooko.failNextFoodWrite()
@@ -833,10 +904,13 @@ private final class OfflineGlooko: URLProtocol {
     private static var accountStatus = 200
     private static var hosts: [String] = []
     private static var listedRegionBase: String?
+    private static var refusedInsulinType: String?
+    private static var refusedGrams: Double?
+    private static var writeFailure: (host: String?, status: Int)?
     private var stopped = false
     private static func access<T>(_ action: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return action() }
 
-    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil } }
+    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil; refusedInsulinType = nil; refusedGrams = nil; writeFailure = nil } }
     /// Every host asked, in order.
     static var requestHosts: [String] { access { hosts } }
     static func listRegion(_ apiBase: String?) { access { listedRegionBase = apiBase } }
@@ -866,7 +940,12 @@ private final class OfflineGlooko: URLProtocol {
     static var foodReadSince: Date? { access { since } }
     static var insulinRecords: [[String: Any]] { access { Array(insulins.values) } }
     static var cancelledRequests: Int { access { cancellations } }
+    /// The next food write fails on whichever hosts try it.
     static func failNextFoodWrite() { access { failWrite = true } }
+    static func refuseInsulin(type: String?) { access { refusedInsulinType = type } }
+    static func refuseFoods(grams: Double?) { access { refusedGrams = grams } }
+    static func failWrites(on host: String?, status: Int?) { access { writeFailure = status.map { (host, $0) } } }
+    static var storedGrams: [Double] { access { foods.values.compactMap { ($0["carbs"] as? NSNumber)?.doubleValue }.sorted() } }
     static func release() { let request = access { () -> OfflineGlooko? in let old = held; held = nil; heldKey = nil; return old }; request?.reply() }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -923,12 +1002,19 @@ private final class OfflineGlooko: URLProtocol {
                     if status == 200 { status = 204 }
                 }
             }
+            else if request.httpMethod == "PUT", let failure = Self.writeFailure, failure.host == nil || failure.host == url.host {
+                status = failure.status
+            }
             else if path == "/api/v2/foods", request.httpMethod == "PUT" {
-                Self.writes += 1
-                if Self.failWrite { Self.failWrite = false; status = 500 }
+                // A write the data host fails is tried again on the app host: count and fail them as one attempt.
+                let second = url.host?.contains("patient-api") == true
+                if !second { Self.writes += 1 }
+                let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let batch = object?["foods"] as? [[String: Any]] ?? []
+                if Self.failWrite { if second { Self.failWrite = false }; status = 500 }
+                else if let refused = Self.refusedGrams, batch.contains(where: { ($0["carbs"] as? NSNumber)?.doubleValue == refused }) { status = 500 }
                 else {
-                    let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                    for food in object?["foods"] as? [[String: Any]] ?? [] { if let id = food["guid"] as? String { Self.foods[id] = food } }
+                    for food in batch { if let id = food["guid"] as? String { Self.foods[id] = food } }
                     status = 204
                 }
             } else if path == "/api/v2/foods" {
@@ -941,6 +1027,7 @@ private final class OfflineGlooko: URLProtocol {
                 let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let batch = object?["insulins"] as? [[String: Any]] ?? []
                 if let refused = Self.refusedInsulinUnits, batch.contains(where: { ($0["value"] as? NSNumber)?.doubleValue == refused }) { status = 500 }
+                else if let type = Self.refusedInsulinType, batch.contains(where: { $0["insulinType"] as? String == type }) { status = 500 }
                 else if Self.refuseSharedBasal, batch.contains(where: { ($0["externalId"] as? String)?.range(of: #"^loop:basal:\d+$"#, options: .regularExpression) != nil }) { status = 500 }
                 else { for entry in batch {
                     // Like Glooko, a soft-deleted GUID is never revived by a later live upsert.

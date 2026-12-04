@@ -62,6 +62,11 @@ struct DiagnosticsView: View {
                             if report.insulinVerified { Label { Text(LocalizedString("All insulin sent by Loop matches Glooko.", comment: "Glooko diagnostics: explanatory text")) } icon: { Image(systemName: "checkmark.circle.fill").foregroundColor(.green) } }
                             else { GlookoWarning(text: LocalizedString("Some insulin entries don't match Glooko. See Insulin below.", comment: "Glooko diagnostics: warning")) }
                         }.accessibilityIdentifier("glooko-live-check-result")
+                        // The check covers what Glooko has confirmed, so say what it leaves out.
+                        if model.data.pendingDoses + model.data.pendingCarbs > 0 {
+                            Text(String(format: LocalizedString("Not covered by this check: %1$ld insulin and %2$ld carb entries still waiting to send.", comment: "Glooko diagnostics: shown under the check result. The parameters are counts."), model.data.pendingDoses, model.data.pendingCarbs))
+                                .font(.footnote).foregroundColor(.secondary).accessibilityIdentifier("glooko-live-check-waiting")
+                        }
                     }
                     if let error = model.data.state.inspectionError {
                         GlookoWarning(text: String(format: LocalizedString("The last check failed, so the results below are from the check before it. %@", comment: "Glooko diagnostics: warning when the latest Glooko check failed. The parameter is the error."), error))
