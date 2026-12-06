@@ -1648,3 +1648,42 @@ extension GlookoService: RemoteDataService {
     public func remoteNotificationWasReceived(_ notification: [String: AnyObject]) async throws {}
 }
 
+extension GlookoService: CustomDebugStringConvertible {
+    public var debugDescription: String { queue.sync { reportLines().joined(separator: "\n") } }
+
+    /// Called on the state queue.
+    private func reportLines() -> [String] {
+        func time(_ date: Date?) -> String { date.map(GlookoClient.isoTimestamp) ?? "-" }
+        var lines = [
+            "## GlookoService",
+            "* onboarded: \(onboarded), signed in: \(accountID != nil), region: \(region.rawValue)",
+            "* sign-in needed: \(syncHealth.authenticationRequired.map { GlookoClient.redact($0) } ?? "no")",
+            "* insulin: \(insulinEnabled), glucose: \(glucoseEnabled), mobile data: \(allowCellular)",
+            "* pending: insulin \(insulin?.due.count ?? 0), carbs \(carbs?.due.count ?? 0), glucose \(glucose?.due.count ?? 0)",
+            "* refused, waiting to retry: insulin \(insulinHeld.count), carbs \(carbHeld.count), glucose \(glucose?.rejected.count ?? 0)",
+            "* insulin kinds refused: \(insulinKindsRefused.map { "\($0.key.rawValue) (HTTP \($0.value))" }.sorted().joined(separator: ", "))",
+            "* Loop history drained: doses \(doseQueryDrained), settings \(settingsQueryDrained), glucose \(glucoseQueryDrained)",
+        ]
+        let storageErrors = [storageError, insulinStorageError, carbStorageError, glucoseStorageError, diagnosticStorageError, retiredDataCleanupError].compactMap { $0 }
+        if !storageErrors.isEmpty { lines.append("* storage errors: \(storageErrors.joined(separator: "; "))") }
+        for child in Mirror(reflecting: statusNow).children {
+            guard let label = child.label else { continue }
+            let mirror = Mirror(reflecting: child.value)
+            let value: Any? = mirror.displayStyle == .optional ? mirror.children.first?.value : child.value
+            switch value {
+            case nil: continue
+            case let date as Date: lines.append("* \(label): \(time(date))")
+            case let list as [String]: if !list.isEmpty { lines.append("* \(label): \(GlookoClient.redact(list.joined(separator: "; ")))") }
+            case let other?: lines.append("* \(label): \(GlookoClient.redact(String(describing: other)))")
+            }
+        }
+        for (stream, progress) in syncHealth.streams.sorted(by: { $0.key < $1.key }) {
+            lines.append("* \(stream): pending since \(time(progress.pendingSince)), submitted \(time(progress.submittedAt)), awaiting since \(time(progress.awaitingSince)), refused since \(time(progress.rejectedSince))")
+        }
+        lines.append("* last callbacks: doses \(time(diagnosticState.lastDoseCallback)), glucose \(time(diagnosticState.lastGlucoseCallback)), settings \(time(diagnosticState.lastSettingsCallback))")
+        lines.append("* recent events:")
+        lines += diagnosticState.events.suffix(50).map { "  * \(time($0.date)) \($0.category): \(GlookoClient.redact($0.message))" }
+        return lines
+    }
+}
+

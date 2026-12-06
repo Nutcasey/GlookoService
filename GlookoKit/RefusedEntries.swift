@@ -10,6 +10,7 @@ public struct RefusedEntries: Sendable {
     public init() {}
 
     public func contains(_ id: String) -> Bool { retryAt[id] != nil }
+    public var count: Int { retryAt.count }
     /// `first` shortens the wait after a first refusal, for records whose failure may well be passing.
     public mutating func hold(_ id: String, first: TimeInterval = RefusedEntries.wait, now: Date = Date()) {
         retryAt[id] = now.addingTimeInterval(contains(id) ? Self.wait : first)
