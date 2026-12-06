@@ -537,6 +537,130 @@ final class ServiceUploadTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(OfflineGlooko.foodReadSince), start)
     }
 
+    private func readyForInsulin(hoursBack: Double = 3) async throws -> GlookoService {
+        start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 3600) * 3600 - hoursBack * 3600)
+        let service = try await signedIn(historyStart: start)
+        try await service.uploadSettingsData([completeSettings(insulinType: .novolog)])
+        try await service.uploadSettingsData([])
+        return service
+    }
+
+    private func bolus(_ id: String, minute: Int, units: Double) -> DoseEntry {
+        DoseEntry(type: .bolus, startDate: start.addingTimeInterval(TimeInterval(minute) * 60), value: units, unit: .units,
+                  deliveredUnits: units, syncIdentifier: id)
+    }
+
+    private func liveBoluses() -> [[String: Any]] {
+        OfflineGlooko.insulinRecords.filter { $0["insulinType"] as? String == "bolus" && $0["softDeleted"] as? Int != 1 }
+    }
+
+    func testABolusAnotherAccountHoldsIsSentUnderThisAccountsOwnID() async throws {
+        let service = try await readyForInsulin()
+        let usual = InsulinOutbox.guid("loop-insulin-bolus|taken")
+        OfflineGlooko.holdElsewhere([usual])
+        try await service.uploadDoseData(created: [bolus("taken", minute: 5, units: 1), bolus("free", minute: 10, units: 2)], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().count == 2 && service.summary.pendingDoses == 0 }
+        XCTAssertNil(service.status.lastError)
+        let moved = try XCTUnwrap(liveBoluses().first { ($0["value"] as? NSNumber)?.doubleValue == 1 })
+        let movedID = try XCTUnwrap(moved["guid"] as? String)
+        XCTAssertNotEqual(movedID, usual)
+        XCTAssertNotNil(service.diagnostics.state.events.first { $0.message.hasSuffix("accepted it under this account's own") })
+
+        // After a relaunch the same dose goes to the same row, and its deletion removes that row.
+        let restored = try XCTUnwrap(GlookoService(rawState: service.rawState)); services.append(restored)
+        try await restored.uploadSettingsData([completeSettings(insulinType: .novolog)])
+        try await restored.uploadSettingsData([])
+        try await restored.uploadDoseData(created: [bolus("taken", minute: 5, units: 1)], deleted: [])
+        try await restored.uploadDoseData(created: [], deleted: [])
+        await restored.uploadIfNeeded(force: true)
+        XCTAssertEqual(liveBoluses().count, 2)
+        try await restored.uploadDoseData(created: [], deleted: [bolus("taken", minute: 5, units: 1)])
+        try await restored.uploadDoseData(created: [], deleted: [])
+        await restored.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().count == 1 && restored.summary.pendingDoses == 0 }
+        XCTAssertEqual(OfflineGlooko.insulinRecords.first { $0["guid"] as? String == movedID }?["softDeleted"] as? Int, 1)
+    }
+
+    func testAPassingServerErrorLeavesABolusOnItsUsualID() async throws {
+        let service = try await readyForInsulin()
+        OfflineGlooko.failNextInsulinWrite()
+        try await service.uploadDoseData(created: [bolus("once", minute: 5, units: 1)], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().count == 1 && service.summary.pendingDoses == 0 }
+        XCTAssertEqual(liveBoluses().first?["guid"] as? String, InsulinOutbox.guid("loop-insulin-bolus|once"))
+    }
+
+    private func accountBolusID(_ id: String) -> String {
+        InsulinOutbox.guid("loop-insulin-bolus|\(GlookoAccount(id: accountID, email: "").storageKey)|\(id)")
+    }
+
+    /// Glooko stored the bolus but answered 500: it mustn't be sent again under another ID.
+    func testABolusStoredDespiteAServerErrorIsNeverSentUnderASecondID() async throws {
+        let service = try await readyForInsulin()
+        let usual = InsulinOutbox.guid("loop-insulin-bolus|stored")
+        OfflineGlooko.storeButFail([usual])
+        try await service.uploadDoseData(created: [bolus("stored", minute: 5, units: 1)], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { service.status.lastError?.contains("Glooko refused 1 insulin entry.") == true }
+        XCTAssertEqual(liveBoluses().compactMap { $0["guid"] as? String }, [usual])
+        OfflineGlooko.storeButFail([])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { service.summary.pendingDoses == 0 }
+        XCTAssertEqual(liveBoluses().compactMap { $0["guid"] as? String }, [usual])
+    }
+
+    /// The same for the account's own ID: a deletion before the next answer must still reach that row.
+    func testACopyStoredDespiteAServerErrorIsTheOneDeletedLater() async throws {
+        let service = try await readyForInsulin()
+        let copy = accountBolusID("lost")
+        OfflineGlooko.holdElsewhere([InsulinOutbox.guid("loop-insulin-bolus|lost")])
+        OfflineGlooko.storeButFail([copy])
+        try await service.uploadDoseData(created: [bolus("lost", minute: 5, units: 1)], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().count == 1 && service.status.lastError != nil }
+        OfflineGlooko.storeButFail([])
+        try await service.uploadDoseData(created: [], deleted: [bolus("lost", minute: 5, units: 1)])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().isEmpty && service.summary.pendingDoses == 0 }
+        XCTAssertEqual(OfflineGlooko.insulinRecords.compactMap { $0["guid"] as? String }, [copy])
+    }
+
+    func testACarbEntryAnotherAccountHoldsIsSentUnderThisAccountsOwnID() async throws {
+        let service = try await signedIn()
+        let taken = SourceCarb(id: "carb", start: start, grams: 20, version: 1, deleted: false, provenanceIdentifier: "offline.loop")
+        OfflineGlooko.holdElsewhere([taken.guids.food])
+        try await stage(carb(20), in: service)
+        try await eventually(timeout: 15) { service.status.carbError?.contains("Glooko refused 1 carb entry.") == true }
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { service.summary.pendingCarbs == 0 && OfflineGlooko.storedGrams == [20] }
+        XCTAssertNil(service.status.carbError)
+        let movedID = try XCTUnwrap(OfflineGlooko.foodRecords.first?["guid"] as? String)
+        XCTAssertNotEqual(movedID, taken.guids.food)
+
+        try await stage(carb(25, version: 2, operation: .update), in: service)
+        try await eventually(timeout: 15) { service.summary.pendingCarbs == 0 && OfflineGlooko.storedGrams == [25] }
+        XCTAssertEqual(OfflineGlooko.foodRecords.compactMap { $0["guid"] as? String }, [movedID])
+    }
+
+    /// More refused boluses than one batch holds mustn't keep a newer one waiting.
+    func testANewBolusGoesAheadOfABacklogGlookoRefuses() async throws {
+        let service = try await readyForInsulin(hoursBack: 5)
+        OfflineGlooko.refuseInsulinEntries(worth: 4)
+        var doses = (1...120).map { bolus("old-\($0)", minute: $0, units: 4) }
+        doses.append(bolus("new", minute: 200, units: 1))
+        try await service.uploadDoseData(created: doses, deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually(timeout: 15) { self.liveBoluses().count == 1 }
+        XCTAssertEqual((liveBoluses().first?["value"] as? NSNumber)?.doubleValue, 1)
+    }
+
     func testCarbsOtherAppsWroteToHealthAreNotSent() async throws {
         let service = try await signedIn()
         try await stage(carb(45, fromLoop: false), in: service)
@@ -906,11 +1030,21 @@ private final class OfflineGlooko: URLProtocol {
     private static var listedRegionBase: String?
     private static var refusedInsulinType: String?
     private static var refusedGrams: Double?
+    private static var idsHeldElsewhere: Set<String> = []
+    private static var failInsulinWrite = false
+    private static var storedButUnanswered: Set<String> = []
     private static var writeFailure: (host: String?, status: Int)?
     private var stopped = false
     private static func access<T>(_ action: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return action() }
 
-    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil; refusedInsulinType = nil; refusedGrams = nil; writeFailure = nil } }
+    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil; refusedInsulinType = nil; refusedGrams = nil; writeFailure = nil; idsHeldElsewhere = []; failInsulinWrite = false; storedButUnanswered = [] } }
+    /// Writes naming these IDs reach Glooko, but the answer is a server error.
+    static func storeButFail(_ ids: Set<String>) { access { storedButUnanswered = ids } }
+    /// IDs another Glooko account already has: a write naming one is answered 500.
+    static func holdElsewhere(_ ids: Set<String>) { access { idsHeldElsewhere = ids } }
+    /// The next insulin write fails on whichever hosts try it.
+    static func failNextInsulinWrite() { access { failInsulinWrite = true } }
+    static var foodRecords: [[String: Any]] { access { Array(foods.values) } }
     /// Every host asked, in order.
     static var requestHosts: [String] { access { hosts } }
     static func listRegion(_ apiBase: String?) { access { listedRegionBase = apiBase } }
@@ -1012,6 +1146,7 @@ private final class OfflineGlooko: URLProtocol {
                 let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let batch = object?["foods"] as? [[String: Any]] ?? []
                 if Self.failWrite { if second { Self.failWrite = false }; status = 500 }
+                else if batch.contains(where: { Self.idsHeldElsewhere.contains($0["guid"] as? String ?? "") }) { status = 500 }
                 else if let refused = Self.refusedGrams, batch.contains(where: { ($0["carbs"] as? NSNumber)?.doubleValue == refused }) { status = 500 }
                 else {
                     for food in batch { if let id = food["guid"] as? String { Self.foods[id] = food } }
@@ -1026,14 +1161,16 @@ private final class OfflineGlooko: URLProtocol {
             else if path == "/api/v2/insulins", request.httpMethod == "PUT" {
                 let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let batch = object?["insulins"] as? [[String: Any]] ?? []
-                if let refused = Self.refusedInsulinUnits, batch.contains(where: { ($0["value"] as? NSNumber)?.doubleValue == refused }) { status = 500 }
+                if Self.failInsulinWrite { if url.host?.contains("patient-api") == true { Self.failInsulinWrite = false }; status = 500 }
+                else if batch.contains(where: { Self.idsHeldElsewhere.contains($0["guid"] as? String ?? "") }) { status = 500 }
+                else if let refused = Self.refusedInsulinUnits, batch.contains(where: { ($0["value"] as? NSNumber)?.doubleValue == refused }) { status = 500 }
                 else if let type = Self.refusedInsulinType, batch.contains(where: { $0["insulinType"] as? String == type }) { status = 500 }
                 else if Self.refuseSharedBasal, batch.contains(where: { ($0["externalId"] as? String)?.range(of: #"^loop:basal:\d+$"#, options: .regularExpression) != nil }) { status = 500 }
                 else { for entry in batch {
                     // Like Glooko, a soft-deleted GUID is never revived by a later live upsert.
                     guard let id = entry["guid"] as? String, (Self.insulins[id]?["softDeleted"] as? Int) != 1 else { continue }
                     Self.insulins[id] = entry
-                }; status = 204 }
+                }; status = batch.contains(where: { Self.storedButUnanswered.contains($0["guid"] as? String ?? "") }) ? 500 : 204 }
             } else if path == "/api/v2/insulins" { payload = ["insulins": Array(Self.insulins.values)] }
             else if path == "/api/v2/pumps" { payload = ["pumps": []] }
             else if path != "/api/v3/users/activities_and_event_data_sync/complete" { status = 500 }

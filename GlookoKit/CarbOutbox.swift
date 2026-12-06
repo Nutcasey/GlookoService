@@ -127,6 +127,33 @@ public struct CarbOutbox: Codable, Equatable, Sendable {
         entries[carb.storageID] = entry
     }
 
+    /// The carb under this account's own ID, to try when Glooko refuses its usual one. Nil unless it is still on
+    /// its usual ID and Glooko has never confirmed it. An older entry not yet matched to its source has none,
+    /// because matching it later rebuilds its ID.
+    public func accountCopy(of carb: SourceCarb, accountKey: String) -> SourceCarb? {
+        guard !carb.deleted, carb.provenanceIdentifier != nil, carb.destinationID == nil, let entry = entries[carb.storageID],
+              entry.confirmedCarb == nil, entry.retireMeal != true else { return nil }
+        var copy = carb
+        copy.destinationID = "\(accountKey)|\(carb.storageID)"
+        return copy
+    }
+
+    /// Moves the entry to the copy and returns what to send. Saved before the copy is sent: if the answer is lost,
+    /// Glooko may hold it, so later edits and deletions must go there.
+    public mutating func adopt(_ copy: SourceCarb) -> SourceCarb? {
+        guard var entry = entries[copy.storageID] else { return nil }
+        entry.carb.destinationID = copy.destinationID; entry.submitted = true
+        entries[copy.storageID] = entry
+        return entry.carb
+    }
+
+    /// Glooko refused the copy and doesn't hold it, so the entry goes back to its usual ID.
+    public mutating func abandon(_ copy: SourceCarb) {
+        guard var entry = entries[copy.storageID], entry.confirmedCarb == nil else { return }
+        entry.carb.destinationID = nil
+        entries[copy.storageID] = entry
+    }
+
     var legacyClockCarbs: [SourceCarb] {
         entries.values.compactMap { entry in
             if let confirmed = entry.confirmedCarb, confirmed.utcOffset == nil { return confirmed }

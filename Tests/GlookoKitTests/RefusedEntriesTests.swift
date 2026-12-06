@@ -84,3 +84,47 @@ private final class AppHostProtocol: URLProtocol {
     }
     override func stopLoading() {}
 }
+
+final class HeldGUIDsTests: XCTestCase {
+    /// A write made after the full read must be seen however much later the check comes, so every follow-up read
+    /// starts from before the full read.
+    func testEveryFollowUpReadStartsBeforeTheFullRead() async throws {
+        HeldProtocol.reset()
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [HeldProtocol.self]
+        let client = GlookoClient(region: .init(signInHosts: ["data.glooko.test"], dataHost: "data.glooko.test"),
+                                  sessionCookie: "invented=1", configuration: config)
+        var known: GlookoClient.HeldGUIDs?
+        let started = Date()
+        let first = await client.holds("insulins", guid: "later", known: &known)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        HeldProtocol.store("later")
+        let second = await client.holds("insulins", guid: "LATER", known: &known)
+        XCTAssertEqual(first, false)
+        XCTAssertEqual(second, true)
+        let cursors = HeldProtocol.cursors
+        XCTAssertEqual(cursors.count, 3)
+        XCTAssertEqual(cursors[1], cursors[2])
+        let parser = ISO8601DateFormatter(); parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        XCTAssertLessThan(try XCTUnwrap(parser.date(from: cursors[1])), started)
+    }
+}
+
+private final class HeldProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var stored: [String] = []
+    private static var asked: [String] = []
+    static var cursors: [String] { lock.lock(); defer { lock.unlock() }; return asked }
+    static func reset() { lock.lock(); defer { lock.unlock() }; stored = []; asked = [] }
+    static func store(_ guid: String) { lock.lock(); defer { lock.unlock() }; stored.append(guid) }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let since = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "lastUpdatedAt" }?.value
+        Self.lock.lock(); Self.asked.append(since ?? ""); let rows = Self.stored.map { ["guid": $0] }; Self.lock.unlock()
+        let body = try! JSONSerialization.data(withJSONObject: ["insulins": rows, "lastPage": true, "lastUpdatedAt": "x", "lastGuid": "y"])
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}

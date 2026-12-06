@@ -47,6 +47,8 @@ public struct InsulinOutbox: Codable, Equatable, Sendable {
     public private(set) var revisions: [String: Int]?
     /// Hours Glooko refused on the ID all accounts share, which now use this account's own.
     public private(set) var movedBasal: Set<String>?
+    /// Boluses Glooko refused on their usual ID and accepted on this account's own.
+    public private(set) var movedBoluses: Set<String>?
 
     public static let bolusSettle: TimeInterval = 10 * 60
     public static let basalSettle: TimeInterval = 15 * 60
@@ -97,7 +99,9 @@ public struct InsulinOutbox: Codable, Equatable, Sendable {
         for dose in doses.values where dose.kind == .bolus && dose.start >= boundary && !dose.isMutable && dose.end <= now.addingTimeInterval(-Self.bolusSettle) {
             let units = Self.rounded(dose.delivered ?? dose.programmed)
             guard units > 0 else { continue }
-            let resolved = identity("loop-insulin-bolus|\(dose.id)")
+            let usual = Self.bolusSeed(dose.id)
+            let own = movedBoluses?.contains(usual) == true ? accountKey.map { Self.bolusSeed(dose.id, accountKey: $0) } : nil
+            let resolved = identity(own ?? usual)
             let guid = resolved.guid
             let old = entries[guid]?.current ?? resolved.previous
             wanted[guid] = Entry(guid: guid, kind: .bolus, start: dose.start, units: units, deleted: false,
@@ -194,6 +198,53 @@ public struct InsulinOutbox: Codable, Equatable, Sendable {
         movedBasal = (movedBasal ?? []).union(["loop-insulin-basal|\(entry.externalID.dropFirst("loop:basal:".count))"])
         entries[entry.guid] = nil
         return true
+    }
+
+    private static func bolusSeed(_ doseID: String, accountKey: String? = nil) -> String {
+        accountKey.map { "loop-insulin-bolus|\($0)|\(doseID)" } ?? "loop-insulin-bolus|\(doseID)"
+    }
+
+    private func currentGUID(_ seed: String) -> String {
+        let revision = revisions?[seed] ?? 0
+        return Self.guid(revision == 0 ? seed : "\(seed)|r\(revision)")
+    }
+
+    /// A bolus under this account's own ID, to try when Glooko refuses its usual one.
+    public struct AccountCopy: Sendable {
+        public let entry: Entry
+        let replaces: String
+        let usualSeed: String
+    }
+
+    /// Nil unless the bolus is still on its usual ID and Glooko has never confirmed it.
+    public func accountCopy(of entry: Entry, accountKey: String) -> AccountCopy? {
+        guard entry.kind == .bolus, !entry.deleted, entries[entry.guid]?.confirmed == nil,
+              let dose = doses.values.first(where: { $0.kind == .bolus && currentGUID(Self.bolusSeed($0.id)) == entry.guid }) else { return nil }
+        var copy = entry
+        copy.guid = currentGUID(Self.bolusSeed(dose.id, accountKey: accountKey))
+        copy.externalID = "loop:bolus:\(copy.guid.prefix(8).lowercased())"
+        return AccountCopy(entry: copy, replaces: entry.guid, usualSeed: Self.bolusSeed(dose.id))
+    }
+
+    /// Moves the bolus to the copy and returns what to send. Saved before the copy is sent: if the answer is lost,
+    /// Glooko may hold it, so later changes and deletions must go there. Nil if the bolus is no longer queued.
+    public mutating func adopt(_ copy: AccountCopy) -> Entry? {
+        guard var current = entries[copy.replaces]?.current else { return nil }
+        current.guid = copy.entry.guid; current.externalID = copy.entry.externalID
+        movedBoluses = (movedBoluses ?? []).union([copy.usualSeed])
+        entries[copy.replaces] = nil
+        entries[current.guid] = Tracked(current: current, confirmed: nil, submitted: true)
+        return current
+    }
+
+    /// Glooko refused the copy and doesn't hold it, so the bolus goes back to its usual ID.
+    public mutating func abandon(_ copy: AccountCopy) {
+        guard let tracked = entries[copy.entry.guid], tracked.confirmed == nil else { return }
+        var current = tracked.current
+        current.guid = copy.replaces; current.externalID = "loop:bolus:\(copy.replaces.prefix(8).lowercased())"
+        movedBoluses?.remove(copy.usualSeed)
+        entries[copy.entry.guid] = nil
+        entries[current.guid] = Tracked(current: current, confirmed: nil, submitted: true)
     }
 
     /// The current GUID for a seed, moving past a revision Glooko holds (or may hold) as deleted.
@@ -409,6 +460,29 @@ public extension GlookoClient {
         }
         let held = heldDeleted.isEmpty ? "" : String(format: LocalizedString("; %ld that Glooko holds as deleted will be sent again as new entries", comment: "Glooko status: added to the batch result. The parameter is a number of insulin entries."), heldDeleted.count)
         return (confirmed, heldDeleted, String(format: LocalizedString("%1$ld of %2$ld insulin entries confirmed in Glooko", comment: "Glooko status: result of an insulin batch. The parameters are counts."), confirmed.count, entries.count) + held)
+    }
+
+    /// What Glooko held of one resource: a full read, and the time before it from which later changes are read.
+    public struct HeldGUIDs: Sendable { var since: String; var guids: Set<String> }
+
+    /// GETs only. Whether Glooko holds this GUID, live or deleted. `known` keeps one full read for the whole send.
+    /// Everything changed since before that read is read again each time, however long ago it was, so a write made
+    /// after it is always seen. Nil when a read is incomplete, so the caller can't take that as absent.
+    public func holds(_ resource: String, guid: String, known: inout HeldGUIDs?) async -> Bool? {
+        func guids(_ scan: SyncScan) -> Set<String>? {
+            guard case .complete = scan.outcome else { return nil }
+            return Set(scan.records.compactMap { ($0["guid"] as? String)?.uppercased() })
+        }
+        if known == nil {
+            // An hour's margin for a phone clock that differs from Glooko's.
+            let since = Self.isoTimestamp(Date().addingTimeInterval(-3600))
+            guard let full = guids(await scan(resource)) else { return nil }
+            known = HeldGUIDs(since: since, guids: full)
+        }
+        guard var held = known, let recent = guids(await scan(resource, since: held.since)) else { return nil }
+        held.guids.formUnion(recent)
+        known = held
+        return held.guids.contains(guid.uppercased())
     }
 
     /// GETs only. Nil when the read is incomplete, so the caller can't take that as absent.

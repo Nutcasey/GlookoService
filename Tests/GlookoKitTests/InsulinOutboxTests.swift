@@ -337,3 +337,76 @@ final class InsulinOutboxTests: XCTestCase {
 
     private static func round(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
 }
+
+final class InsulinAccountCopyTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func queued() -> (InsulinOutbox, SourceDose) {
+        var outbox = InsulinOutbox(reportingStart: start)
+        let dose = SourceDose(id: "dose", kind: .bolus, start: start.addingTimeInterval(60), end: start.addingTimeInterval(90), programmed: 1, delivered: 1)
+        outbox.stage(created: [dose], deleted: [])
+        outbox.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        return (outbox, dose)
+    }
+
+    func testAnAdoptedBolusKeepsThisAccountsIDThroughRefreshAndDeletion() throws {
+        var (outbox, dose) = queued()
+        let first = try XCTUnwrap(outbox.due.first)
+        let copy = try XCTUnwrap(outbox.accountCopy(of: first, accountKey: "account"))
+        XCTAssertNotEqual(copy.entry.guid, first.guid)
+        XCTAssertNotEqual(copy.entry.externalID, first.externalID)
+        outbox.markSubmitted([first])
+        XCTAssertEqual(outbox.adopt(copy), copy.entry); outbox.confirm(copy.entry)
+        outbox.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        XCTAssertEqual(outbox.due, [])
+        XCTAssertEqual(outbox.confirmedEntries.map(\.guid), [copy.entry.guid])
+        XCTAssertNil(outbox.accountCopy(of: copy.entry, accountKey: "account"))
+        outbox.stage(created: [], deleted: [dose])
+        outbox.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        XCTAssertEqual(outbox.due.map(\.guid), [copy.entry.guid])
+        XCTAssertEqual(outbox.due.map(\.deleted), [true])
+    }
+
+    /// Loop deletes the dose while its copy is on the way to Glooko: the row Glooko now holds must be deleted.
+    func testADoseDeletedWhileItsCopyWasSentIsDeletedThere() throws {
+        var (outbox, dose) = queued()
+        let first = try XCTUnwrap(outbox.due.first)
+        let copy = try XCTUnwrap(outbox.accountCopy(of: first, accountKey: "account"))
+        outbox.markSubmitted([first])
+        outbox.stage(created: [], deleted: [dose])
+        outbox.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        XCTAssertEqual(outbox.adopt(copy)?.deleted, true)
+        XCTAssertEqual(outbox.due.map(\.guid), [copy.entry.guid])
+        XCTAssertEqual(outbox.due.map(\.deleted), [true])
+    }
+
+    func testARefusedCopyIsAbandonedAndAnUnansweredOneIsKeptAcrossASave() throws {
+        var (outbox, _) = queued()
+        let first = try XCTUnwrap(outbox.due.first)
+        let copy = try XCTUnwrap(outbox.accountCopy(of: first, accountKey: "account"))
+        outbox.markSubmitted([first])
+        _ = outbox.adopt(copy)
+        var restored = try JSONDecoder().decode(InsulinOutbox.self, from: JSONEncoder().encode(outbox))
+        restored.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        XCTAssertEqual(restored.due.map(\.guid), [copy.entry.guid])
+        outbox.abandon(copy)
+        outbox.refresh(now: start.addingTimeInterval(3600), accountKey: "account")
+        XCTAssertEqual(outbox.due, [first])
+    }
+
+    func testAnOlderCarbEntryNotMatchedToItsSourceHasNoCopy() throws {
+        var outbox = CarbOutbox()
+        let legacy = SourceCarb(id: "old", start: start, grams: 10, version: 1, deleted: false)
+        let current = SourceCarb(id: "new", start: start, grams: 10, version: 1, deleted: false, provenanceIdentifier: "loop")
+        try outbox.stage([legacy, current])
+        XCTAssertNil(outbox.accountCopy(of: legacy, accountKey: "account"))
+        XCTAssertNotNil(outbox.accountCopy(of: current, accountKey: "account"))
+    }
+
+    func testAConfirmedOrBasalEntryHasNoCopy() throws {
+        var (outbox, _) = queued()
+        let first = try XCTUnwrap(outbox.due.first)
+        outbox.confirm(first)
+        XCTAssertNil(outbox.accountCopy(of: first, accountKey: "account"))
+    }
+}

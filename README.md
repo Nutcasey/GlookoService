@@ -283,13 +283,15 @@ The service saves each change from Loop before acknowledging it. Nothing is lost
 
 **Carbs** have their own queue and retries. An edit updates the same food entry, and a deletion soft-deletes it. A failed carb upload retries without needing another change in Loop.
 
-If Glooko refuses a batch of insulin or carb entries, the batch is split until the refused entry is alone. The rest are sent, and that entry is named in **Recent activity**, kept on the phone and tried again every hour (a carb entry first after 30 seconds), or when you tap **Send now**. Refused entries go behind everything not yet tried, so they can't keep newer ones waiting.
+If Glooko refuses a batch of insulin or carb entries, the batch is split until the refused entry is alone. The rest are sent, and that entry is named in **Recent activity**, kept on the phone and tried again every hour (a carb entry first after 30 seconds), or when you tap **Send now**. Newest entries are sent first, and refused ones go behind everything not yet tried, so they can't keep newer ones waiting.
 
 Boluses and basal hours are sent separately. If Glooko refuses three of one kind in a row and accepts none, that kind waits for the next send and the status screen says so, while the other kind, carbs and glucose carry on.
 
 If the data host fails an insulin or carb write with a server error (HTTP 5xx), the same records are sent to the host Glooko's phone app writes to, `<region>.patient-api.glooko.com`. Writes are keyed on the entry's ID, so this can't create a copy. HTTP 408, 429, 502, 503 and 504 mean Glooko is busy or down: no entry is blamed and the queue waits.
 
 Basal hours from 7 November 2026 19:00 UTC have an ID that includes a hash of the Glooko account. Earlier hours used an ID every account shared, and they keep it so that nothing already in Glooko is sent twice. If Glooko refuses a basal hour on the shared ID and doesn't hold it, that hour moves to the account's own ID.
+
+Bolus and carb IDs come from Loop's own entry, so they are the same whichever Glooko account you use, and Glooko answers HTTP 500 to an ID another account already holds. This can happen after you change account. When Glooko answers 500 to a bolus or carb sent on its own, and doesn't hold it for your account, Loop tries it again (a bolus at once, a carb entry after its first wait) and then under an ID that includes your account. The new ID is kept only if Glooko accepts it; later edits and deletions use it. **Recent activity** says when this happens. We can't rule out another cause for a 500, and in that case the entry stays as it was.
 
 Insulin and carb confirmations fall back to a complete read when an already accepted retry falls outside the recent-update cursor. Temporary account-check failures remain retryable. Signing in again resumes retained work without requiring a new source event.
 
@@ -380,7 +382,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | Sign-in refused | The error quotes Glooko's own reason and says what to do. **Open my.glooko.com** (or your region's site) checks the email and password on Glooko's website, where you can reset the password. If the website accepts them but Loop doesn't, tap **Share sign-in log** |
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
-| **Glooko is refusing boluses** or **carb entries (HTTP 500)** | Glooko's server failed every one tried, on both hosts. They're kept and retried. Share the diagnostics log |
+| **Glooko is refusing boluses** or **carb entries (HTTP 500)** | Glooko's server failed every one tried, on both hosts. They're kept and retried, and Loop tries a bolus or carb entry under your account's own ID. Share the diagnostics log |
 | Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |
 | That note appeared although your pump is real, such as a Medtrum | Update Loop, then delete the Glooko service, choose **Delete and keep local history** and add it again. Loop sends its history again, and insulin it still holds from your reporting start is sent without duplicating what's already in Glooko |
 | **Pump: Waiting for a pump** after relaunch | Check the host integration's restored-device snapshot. Don't disguise the source by changing a manufacturer string |

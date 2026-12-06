@@ -657,6 +657,7 @@ public final class GlookoService: Service {
             var refusedAlone: [InsulinOutbox.Kind: Int] = [:]
             var accepted = Set<InsulinOutbox.Kind>(), setAside = Set<InsulinOutbox.Kind>()
             var attempted: [String: InsulinOutbox.Entry] = [:]
+            var heldInGlooko: GlookoClient.HeldGUIDs?
             var unconfirmed = false
             // Basal hours and boluses are sent separately, so Glooko refusing one kind never holds up the other.
             for _ in 0..<80 {
@@ -667,7 +668,8 @@ public final class GlookoService: Service {
                     try reconcileInsulin()
                     guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded")) }
                     let waiting = outbox.due.filter { !setAside.contains($0.kind) && attempted[$0.guid] != $0 }
-                    let due = insulinHeld.nextBatch(waiting, limit: batchLimit, id: \.guid, kind: \.kind)
+                    // Newest first, so entries Glooko keeps refusing can't hold up today's insulin.
+                    let due = insulinHeld.nextBatch(waiting.reversed(), limit: batchLimit, id: \.guid, kind: \.kind)
                     guard !due.isEmpty else { return nil }
                     outbox.markSubmitted(due)
                     try saveInsulin(outbox)
@@ -678,23 +680,26 @@ public final class GlookoService: Service {
                 guard let (due, timeZone) = batch else { return }
                 let kind = due[0].kind
                 queue.sync { recordDiagnostic("insulin", "Sending \(due.count) entries: \(due.filter { $0.kind == .basal }.count) basal hours, \(due.filter { $0.kind == .bolus }.count) boluses, \(due.filter(\.deleted).count) deletions") }
-                let result: (confirmed: [InsulinOutbox.Entry], heldDeleted: [InsulinOutbox.Entry], detail: String)
-                do { result = try await transport.submitInsulin(due, timeZone: timeZone) }
-                catch GlookoError.authenticationRequired {
-                    transport = try await authenticatedClient(generation, replacing: transport)
-                    try check(generation)
-                    result = try await transport.submitInsulin(due, timeZone: timeZone)
-                }
+                var answer: InsulinResult?
+                var sent = due, underAccountID = false
+                do { answer = try await submitInsulin(due, timeZone: timeZone, transport: &transport, generation: generation) }
                 catch GlookoError.entriesRefused(let status, _) {
+                    if due.count == 1, status == 500,
+                       let retried = try await retryRefusedBolus(due[0], timeZone: timeZone, held: &heldInGlooko, transport: &transport, generation: generation) {
+                        (sent, answer) = ([retried.entry], retried.result)
+                        underAccountID = retried.result != nil && retried.entry.guid != due[0].guid
+                    }
+                    if answer == nil {
                     // An ID every account shares may already be taken. Only move it once Glooko is known not to hold it.
-                    let movable = due.count == 1 && queue.sync { insulin?.canMoveToAccountID(due[0]) == true }
-                    let absent = movable ? await transport.holdsInsulin(due[0]) == false : false
+                    let refused = sent
+                    let movable = refused.count == 1 && queue.sync { insulin?.canMoveToAccountID(refused[0]) == true }
+                    let absent = movable ? await transport.holdsInsulin(refused[0]) == false : false
                     // Glooko doesn't say which entry it objects to. Halve the batch until the entry is alone, so the rest
                     // still go. Several lone refusals with nothing of that kind accepted: set the kind aside for now.
                     queue.sync {
                         guard lifecycle == generation, !deleted else { return }
-                        recordDiagnostic("insulin error", "Glooko refused \(due.count) \(kind.rawValue) entries (HTTP \(status))")
-                        guard due.count == 1, let entry = due.first else { batchLimit = due.count / 2; return }
+                        recordDiagnostic("insulin error", "Glooko refused \(refused.count) \(kind.rawValue) entries (HTTP \(status))")
+                        guard refused.count == 1, let entry = refused.first else { batchLimit = refused.count / 2; return }
                         if absent, var outbox = insulin, outbox.moveToAccountID(entry), (try? saveInsulin(outbox)) != nil {
                             recordDiagnostic("insulin", "Moved the basal at \(WallClock(timeZone: timeZone).string(entry.start).prefix(16)) to this account's own ID")
                             batchLimit = 100
@@ -712,12 +717,15 @@ public final class GlookoService: Service {
                     }
                     changed()
                     continue
+                    }
                 }
-                batchLimit = 100
-                due.forEach { attempted[$0.guid] = $0 }
+                guard let result = answer else { continue }
+                // Entries next to one that needed this account's ID are likely to need it too, so send them singly.
+                batchLimit = underAccountID ? 1 : 100
+                sent.forEach { attempted[$0.guid] = $0 }
                 if result.confirmed.isEmpty && result.heldDeleted.isEmpty { setAside.insert(kind) }
                 else { accepted.insert(kind) }
-                if result.confirmed.count != due.count && result.heldDeleted.isEmpty { unconfirmed = true }
+                if result.confirmed.count != sent.count && result.heldDeleted.isEmpty { unconfirmed = true }
                 try check(generation)
                 try queue.sync {
                     guard lifecycle == generation, !deleted, var outbox = insulin else { throw CancellationError() }
@@ -741,6 +749,63 @@ public final class GlookoService: Service {
         catch ServiceError.waiting(let reason) { GlookoLog.info("insulin", "Not sending yet: \(reason)") }
         catch {
             queue.sync { if lifecycle == generation && !deleted { currentStatus.lastError = GlookoClient.errorDescription(error); recordDiagnostic("insulin error", GlookoClient.errorDescription(error)) } }
+        }
+    }
+
+    private typealias InsulinResult = (confirmed: [InsulinOutbox.Entry], heldDeleted: [InsulinOutbox.Entry], detail: String)
+
+    private func submitInsulin(_ entries: [InsulinOutbox.Entry], timeZone: TimeZone, transport: inout GlookoClient,
+                               generation: UUID) async throws -> InsulinResult {
+        do { return try await transport.submitInsulin(entries, timeZone: timeZone) }
+        catch GlookoError.authenticationRequired {
+            transport = try await authenticatedClient(generation, replacing: transport)
+            try check(generation)
+            return try await transport.submitInsulin(entries, timeZone: timeZone)
+        }
+    }
+
+    /// Glooko answers HTTP 500 to an ID it already has from another account, such as after changing account. So a
+    /// bolus it refuses on its own is sent once more and then, if this account doesn't hold it, under this
+    /// account's own ID. A nil result means refused: the entry returned is the one still queued. Nil overall if
+    /// there was no other ID to try.
+    private func retryRefusedBolus(_ entry: InsulinOutbox.Entry, timeZone: TimeZone, held: inout GlookoClient.HeldGUIDs?,
+                                   transport: inout GlookoClient, generation: UUID) async throws
+        -> (entry: InsulinOutbox.Entry, result: InsulinResult?)? {
+        let copy = queue.sync { () -> InsulinOutbox.AccountCopy? in
+            guard lifecycle == generation, !deleted, let accountID else { return nil }
+            return insulin?.accountCopy(of: entry, accountKey: GlookoAccount(id: accountID, email: "").storageKey)
+        }
+        guard let copy else { return nil }
+        // One 500 can be passing: ask again before blaming the ID.
+        do { return (entry, try await submitInsulin([entry], timeZone: timeZone, transport: &transport, generation: generation)) }
+        catch GlookoError.entriesRefused {}
+        // Checked after the last refusal: a write that answered 500 may still have been stored.
+        let stored = await transport.holds("insulins", guid: entry.guid, known: &held)
+        try check(generation)
+        guard stored == false else { return nil }
+        let moved = try queue.sync { () throws -> InsulinOutbox.Entry? in
+            guard lifecycle == generation, !deleted, var outbox = insulin else { throw CancellationError() }
+            guard let moved = outbox.adopt(copy) else { return nil }
+            try saveInsulin(outbox)
+            return moved
+        }
+        guard let moved else { return nil }
+        let time = WallClock(timeZone: timeZone).string(moved.start).prefix(16)
+        do {
+            let result = try await submitInsulin([moved], timeZone: timeZone, transport: &transport, generation: generation)
+            queue.sync { recordDiagnostic("insulin", "Glooko refused the bolus at \(time) under its usual ID and accepted it under this account's own") }
+            return (moved, result)
+        } catch GlookoError.entriesRefused {
+            let kept = await transport.holds("insulins", guid: moved.guid, known: &held) != false
+            try check(generation)
+            try queue.sync {
+                guard lifecycle == generation, !deleted, var outbox = insulin else { throw CancellationError() }
+                recordDiagnostic("insulin error", "Glooko also refused the bolus at \(time) under this account's own ID")
+                guard !kept else { return }
+                outbox.abandon(copy)
+                try saveInsulin(outbox)
+            }
+            return (kept ? moved : entry, nil)
         }
     }
 
@@ -941,6 +1006,7 @@ public final class GlookoService: Service {
             }
             var batchLimit = 100, refusedAlone = 0, anyAccepted = false
             var attempted: [String: SourceCarb] = [:]
+            var heldInGlooko: GlookoClient.HeldGUIDs?
             for _ in 0..<80 {
                 try check(generation)
                 let batch = try queue.sync { () throws -> ([SourceCarb], Set<String>, TimeZone)? in
@@ -948,7 +1014,7 @@ public final class GlookoService: Service {
                     guard var outbox = carbs else { throw ServiceError.blocked(carbStorageError ?? LocalizedString("Loop's record of carbs sent to Glooko is unavailable", comment: "Glooko error: saved carb uploads aren't loaded")) }
                     // Edits and new entries drain at once. Unchanged unconfirmed rows wait for backoff.
                     let waiting = outbox.due.filter { attempted[$0.storageID] != $0 }
-                    let due = carbHeld.nextBatch(waiting, limit: batchLimit, id: Self.holdKey, kind: { _ in 0 })
+                    let due = carbHeld.nextBatch(waiting.reversed(), limit: batchLimit, id: Self.holdKey, kind: { _ in 0 })
                     guard !due.isEmpty else { return nil }
                     outbox.markSubmitted(due)
                     try saveCarbs(outbox)
@@ -956,21 +1022,23 @@ public final class GlookoService: Service {
                     return (due, outbox.retiringMeals.intersection(due.map(\.storageID)), contexts.last?.timeZone ?? .current)
                 }
                 guard let (due, retiring, timeZone) = batch else { return }
-                let result: (confirmed: [SourceCarb], detail: String)
-                do {
-                    do { result = try await transport.submitCarbs(due, retiringMeals: retiring, timeZone: timeZone) }
-                    catch GlookoError.authenticationRequired {
-                        transport = try await authenticatedClient(generation, replacing: transport)
-                        try check(generation)
-                        result = try await transport.submitCarbs(due, retiringMeals: retiring, timeZone: timeZone)
-                    }
-                } catch GlookoError.carbsRefused(let status) {
+                var answer: CarbResult?
+                var sent = due, underAccountID = false
+                do { answer = try await submitCarbs(due, retiring: retiring, timeZone: timeZone, transport: &transport, generation: generation) }
+                catch GlookoError.carbsRefused(let status) {
                     try check(generation)
+                    if due.count == 1, status == 500, retiring.isEmpty,
+                       let retried = try await retryRefusedCarb(due[0], timeZone: timeZone, held: &heldInGlooko, transport: &transport, generation: generation) {
+                        (sent, answer) = ([retried.carb], retried.result)
+                        underAccountID = retried.result != nil
+                    }
+                    if answer == nil {
+                    let refused = sent
                     // As for insulin: halve until the entry is alone, so one entry never holds up the rest.
                     let stop = queue.sync { () -> Bool in
                         guard lifecycle == generation, carbTaskID == id, !deleted else { return true }
-                        recordDiagnostic("carb error", "Glooko refused \(due.count) carb entries (HTTP \(status))")
-                        guard due.count == 1, let carb = due.first else { batchLimit = due.count / 2; return false }
+                        recordDiagnostic("carb error", "Glooko refused \(refused.count) carb entries (HTTP \(status))")
+                        guard refused.count == 1, let carb = refused.first else { batchLimit = refused.count / 2; return false }
                         carbHeld.hold(Self.holdKey(carb), first: 30)
                         recordDiagnostic("carb error", "Glooko refused the carb entry at \(WallClock(timeZone: timeZone).string(carb.start).prefix(16)); it will be tried again")
                         refusedAlone += 1
@@ -982,9 +1050,11 @@ public final class GlookoService: Service {
                     changed()
                     if stop { return }
                     continue
+                    }
                 }
-                batchLimit = 100
-                due.forEach { attempted[$0.storageID] = $0 }
+                guard let result = answer else { continue }
+                batchLimit = underAccountID ? 1 : 100
+                sent.forEach { attempted[$0.storageID] = $0 }
                 try check(generation)
                 try queue.sync {
                     guard lifecycle == generation, carbTaskID == id, !deleted else { throw CancellationError() }
@@ -1003,6 +1073,63 @@ public final class GlookoService: Service {
             queue.sync {
                 if lifecycle == generation, !deleted { currentStatus.carbError = "Carbs not sent yet: \(GlookoClient.errorDescription(error))"; recordDiagnostic("carb error", GlookoClient.errorDescription(error)) }
             }
+        }
+    }
+
+    private typealias CarbResult = (confirmed: [SourceCarb], detail: String)
+
+    private func submitCarbs(_ carbs: [SourceCarb], retiring: Set<String>, timeZone: TimeZone, transport: inout GlookoClient,
+                             generation: UUID) async throws -> CarbResult {
+        do { return try await transport.submitCarbs(carbs, retiringMeals: retiring, timeZone: timeZone) }
+        catch GlookoError.authenticationRequired {
+            transport = try await authenticatedClient(generation, replacing: transport)
+            try check(generation)
+            return try await transport.submitCarbs(carbs, retiringMeals: retiring, timeZone: timeZone)
+        }
+    }
+
+    /// As for a refused bolus, but only once the same entry has been refused before: its first wait is short enough
+    /// to be the second try.
+    private func retryRefusedCarb(_ carb: SourceCarb, timeZone: TimeZone, held: inout GlookoClient.HeldGUIDs?,
+                                  transport: inout GlookoClient, generation: UUID) async throws
+        -> (carb: SourceCarb, result: CarbResult?)? {
+        let copy = queue.sync { () -> SourceCarb? in
+            guard lifecycle == generation, !deleted, let accountID, carbHeld.contains(Self.holdKey(carb)) else { return nil }
+            return carbs?.accountCopy(of: carb, accountKey: GlookoAccount(id: accountID, email: "").storageKey)
+        }
+        guard let copy else { return nil }
+        // Checked after the refusal: a write that answered 500 may still have been stored.
+        let stored = await transport.holds("foods", guid: carb.guids.food, known: &held)
+        try check(generation)
+        guard stored == false else { return nil }
+        let moved = try queue.sync { () throws -> SourceCarb? in
+            guard lifecycle == generation, !deleted, var outbox = carbs else { throw CancellationError() }
+            guard let moved = outbox.adopt(copy) else { return nil }
+            try saveCarbs(outbox)
+            carbs = outbox
+            return moved
+        }
+        guard let moved else { return nil }
+        let time = WallClock(timeZone: timeZone).string(moved.start).prefix(16)
+        do {
+            let result = try await submitCarbs([moved], retiring: [], timeZone: timeZone, transport: &transport, generation: generation)
+            queue.sync {
+                carbHeld.release(Self.holdKey(carb))
+                recordDiagnostic("carbs", "Glooko refused the carb entry at \(time) under its usual ID and accepted it under this account's own")
+            }
+            return (moved, result)
+        } catch GlookoError.carbsRefused {
+            let kept = await transport.holds("foods", guid: moved.guids.food, known: &held) != false
+            try check(generation)
+            try queue.sync {
+                guard lifecycle == generation, !deleted, var outbox = carbs else { throw CancellationError() }
+                recordDiagnostic("carb error", "Glooko also refused the carb entry at \(time) under this account's own ID")
+                guard !kept else { return }
+                outbox.abandon(copy)
+                try saveCarbs(outbox)
+                carbs = outbox
+            }
+            return (kept ? moved : carb, nil)
         }
     }
 
