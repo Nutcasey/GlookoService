@@ -63,7 +63,7 @@ This repository builds a plugin, not a standalone app. It must be included in a 
 Requirements:
 
 - Loop, LoopKit and their dependencies from a matching **next-dev** workspace.
-- A Glooko account in the United States, Canada, Europe and UK, or Germany and France region. Two-step sign-in isn't supported.
+- A Glooko account in the United States, Canada, Europe and UK, or Germany and France region. Accounts with two-step verification can enter the code Glooko sends; this hasn't been tried with a real two-step account yet.
 - A real pump that Loop can identify, for insulin reporting. A simulator is enough for the screens, carbs and the connection check.
 - iOS **17.6 or later**. The documented builds used Xcode **27.1**.
 
@@ -107,6 +107,7 @@ Open **Settings → Add Service → Glooko** and work down the screen:
 4. **Use mobile data** is off by default, so Loop waits for Wi-Fi. Low Data Mode networks are never used.
 5. **Send history from** defaults to now and goes back up to seven days, as far as Loop still has history. This option only appears on first setup.
 6. Tap **Sign in**.
+7. **Two-step verification:** if your account uses it, enter the 6-digit code Glooko sends and tap **Verify code**. **Send a new code** asks for another. **Don't ask again on this iPhone** (off by default) keeps what Glooko sets to remember the device in the Keychain. Otherwise, when the Glooko session ends, nothing is sent until you sign in and enter a new code. A saved password alone can't get past this step.
 
 If you reconnect an account that still has local history, sending carries on from where it stopped. Choosing a new date doesn't discard or restart that history.
 
@@ -403,7 +404,8 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 - Credentials are stored per account in the iOS Keychain. They are available after first unlock, kept on this device only and never synced through iCloud.
 - A saved password can be read by this app and sent to Glooko again to restore a session.
 - There is no registered OAuth client. Sign-in uses Glooko's patient-app session API.
-- A rejected password, the wrong region, account restrictions, two-step sign-in or a missing saved password all require you to sign in yourself.
+- A rejected password, the wrong region, account restrictions, a two-step verification code or a missing saved password all require you to sign in yourself.
+- With **Don't ask again on this iPhone**, the cookie Glooko sets for that is stored like a saved password and sent with later sign-ins. Deleting the service removes it.
 - Automatic password retries are rate-limited and shared between the insulin, glucose and carb senders.
 
 **Local storage:** upload history and diagnostics are kept in the app's protected, per-account storage. A new account gets separate history. If storage can't be read, Loop says so; confirmed history is never silently replaced with an empty queue.
@@ -429,7 +431,8 @@ Neither option touches data in Glooko or Loop's own records. Turning off **Send 
 - **Glucose source label:** glucose shows as Abbott/CSV in Glooko, even for Dexcom. No route that keeps the native source has been found: the patient API's CGM PUT route returned "Not available".
 - **Not uploaded:** meal descriptions, insulin concentrations and catalogue medication links.
 - **Regions:** each region's hosts are the ones Glooko's own web app for that region uses (`<region>.api.glooko.com`), with `<region>.patient-api.glooko.com` tried when an insulin or carb write fails with a server error. Only Europe has been tested with a real account. United States, Canada and Germany and France sign-in and sending haven't been tested with real accounts yet.
-- **Not supported:** two-step sign-in and a supported public OAuth write route.
+- **Two-step verification:** uses the requests Glooko's own website makes for a code. Not tried with a real two-step account.
+- **Not supported:** a supported public OAuth write route.
 
 Earlier versions sent insulin through a virtual Omnipod pump-file route. **The current service doesn't use that route,** and its file encoder, ingestion checks and repair code have been removed. What remains (`PumpHistoryLog`, `LegacyPumpHistory.swift`) only decodes old stored history so existing installations can migrate:
 

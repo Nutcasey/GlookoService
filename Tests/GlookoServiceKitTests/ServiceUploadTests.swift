@@ -88,6 +88,39 @@ final class ServiceUploadTests: XCTestCase {
         return complete
     }
 
+    func testATwoStepAccountSignsInOnceItsCodeIsEntered() async throws {
+        OfflineGlooko.requireTwoStep()
+        let service = GlookoService(); services.append(service)
+        do {
+            _ = try await service.signIn(email: "offline@example.test", password: "invented", rememberPassword: true, insulinEnabled: true, allowCellular: true)
+            XCTFail("Expected a code request")
+        } catch GlookoError.twoFactorRequired { }
+        XCTAssertFalse(service.isOnboarded)
+        do { _ = try await service.completeSignIn(code: "000000", trustDevice: false); XCTFail("Expected a wrong code") }
+        catch GlookoError.codeRejected { }
+        XCTAssertFalse(service.isOnboarded)
+        XCTAssertTrue(service.awaitsSignInCode)
+        let email = try await service.completeSignIn(code: "345678", trustDevice: false)
+        XCTAssertEqual(email, "offline@example.test")
+        XCTAssertTrue(service.isOnboarded)
+        do { _ = try await service.completeSignIn(code: "345678", trustDevice: false); XCTFail("Nothing is waiting") }
+        catch GlookoError.notSignedIn { }
+    }
+
+    func testAnAccountCheckThatFailsAfterTheCodeStartsAgainFromThePassword() async throws {
+        OfflineGlooko.requireTwoStep()
+        let service = GlookoService(); services.append(service)
+        do {
+            _ = try await service.signIn(email: "offline@example.test", password: "invented", insulinEnabled: true, allowCellular: true)
+            XCTFail("Expected a code request")
+        } catch GlookoError.twoFactorRequired { }
+        OfflineGlooko.setAccountStatus(503)
+        do { _ = try await service.completeSignIn(code: "345678", trustDevice: false); XCTFail("Expected the account check to fail") }
+        catch GlookoError.requestRejected { }
+        XCTAssertFalse(service.awaitsSignInCode, "The code is used up, so the form must not keep asking for it")
+        XCTAssertFalse(service.isOnboarded)
+    }
+
     /// A logged dose is real insulin whatever the pump is. Glooko must show it as manual, not as the pump's drug.
     func testLoggedDoseIsSentAsManualEvenWithoutARealPump() async throws {
         let service = try await signedIn(historyStart: start)
@@ -1032,12 +1065,15 @@ private final class OfflineGlooko: URLProtocol {
     private static var refusedGrams: Double?
     private static var idsHeldElsewhere: Set<String> = []
     private static var failInsulinWrite = false
+    private static var twoStep = false
     private static var storedButUnanswered: Set<String> = []
     private static var writeFailure: (host: String?, status: Int)?
     private var stopped = false
     private static func access<T>(_ action: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return action() }
 
-    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil; refusedInsulinType = nil; refusedGrams = nil; writeFailure = nil; idsHeldElsewhere = []; failInsulinWrite = false; storedButUnanswered = [] } }
+    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil; refusedInsulinType = nil; refusedGrams = nil; writeFailure = nil; idsHeldElsewhere = []; failInsulinWrite = false; twoStep = false; storedButUnanswered = [] } }
+    /// Sign-in asks for a code; only 345678 is accepted.
+    static func requireTwoStep() { access { twoStep = true } }
     /// Writes naming these IDs reach Glooko, but the answer is a server error.
     static func storeButFail(_ ids: Set<String>) { access { storedButUnanswered = ids } }
     /// IDs another Glooko account already has: a write naming one is answered 500.
@@ -1107,7 +1143,10 @@ private final class OfflineGlooko: URLProtocol {
         var headers = ["Content-Type": "application/json", "Date": date.string(from: Date())]
         Self.access {
             if path == "/api/v2/users/region" { payload = ["urls": ["apiBase": Self.listedRegionBase ?? "https://eu.patient-api.glooko.com"]] }
-            else if path.contains("sign_in") { Self.signIns += 1; if Self.rejectCredentials { status = 401 } else { headers["Set-Cookie"] = "_logbook-web_session=invented; Path=/; Secure" } }
+            else if path.contains("sign_in") { Self.signIns += 1; if Self.rejectCredentials { status = 401 } else { headers["Set-Cookie"] = "_logbook-web_session=invented; Path=/; Secure"; if Self.twoStep { payload = ["two_fa_required": true] } } }
+            else if path == "/api/v3/users/two_fa_validate_otp" {
+                if (try? JSONSerialization.jsonObject(with: self.body()) as? [String: Any])?["otpAttempt"] as? String != "345678" { status = 401; payload = ["code": "invalid", "error": "Wrong code"] }
+            }
             else if path == "/api/v2/users", Self.rejectCredentials { status = 401 }
             else if path == "/api/v2/users", Self.accountStatus != 200 { status = Self.accountStatus }
             else if path == "/api/v2/users" { payload = ["users": [["guid": Self.account, "email": "offline@example.test", "softDeleted": false]]] }
