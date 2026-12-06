@@ -213,6 +213,11 @@ final class ServiceUploadTests: XCTestCase {
         try await eventually(timeout: 15) { boluses() == [1, 2, 3, 5, 6, 7] }
         try await eventually { service.status.lastError?.contains("Glooko refused 1 insulin entry.") == true }
         XCTAssertNotNil(service.diagnostics.state.events.first { $0.category == "insulin error" && $0.message.hasPrefix("Glooko refused the bolus at ") })
+        let report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 1,"), report)
+        XCTAssertTrue(report.contains("* lastError: Glooko refused 1 insulin entry."), report)
+        XCTAssertTrue(report.contains("insulin error: Glooko refused the bolus at "), report)
+        XCTAssertFalse(report.contains("offline@example.test"), report)
 
         OfflineGlooko.refuseInsulinEntries(worth: nil)
         await service.uploadIfNeeded(force: true)
