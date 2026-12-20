@@ -1758,7 +1758,8 @@ extension GlookoService: CustomDebugStringConvertible {
         }
         lines.append("* last callbacks: doses \(time(diagnosticState.lastDoseCallback)), glucose \(time(diagnosticState.lastGlucoseCallback)), settings \(time(diagnosticState.lastSettingsCallback))")
         lines.append("* recent events:")
-        lines += diagnosticState.events.suffix(50).map { "  * \(time($0.date)) \($0.category): \(GlookoClient.redact($0.message))" }
+        // All of them: routine requests fill 50 within minutes, and refused entries are tried again hourly.
+        lines += diagnosticState.events.map { "  * \(time($0.date)) \($0.category): \(GlookoClient.redact($0.message))" }
         return lines
     }
 }
