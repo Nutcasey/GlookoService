@@ -116,6 +116,7 @@ public final class GlookoService: Service {
     private var glucoseWakeRequested = false
     private var glucoseRepository: GlucoseOutboxRepository { .init(directory: repository.directory) }
     private let credentials = GlookoCredentials()
+    private var pendingSignIn: SignInAttempt?
     private var rememberPassword = false
     private var credentialProtectionMigrated = false
     private var insulinEnabled = false
@@ -313,7 +314,12 @@ public final class GlookoService: Service {
         }
         GlookoLog.info("service", "Sign-in requested: region \(region.rawValue), email \(GlookoLog.maskedEmail(email)), history from \(historyStart.map(GlookoClient.isoTimestamp) ?? "unchanged"), remember password \(rememberPassword), insulin \(insulinEnabled), glucose \(glucoseEnabled), mobile data \(allowCellular), existing account \(queue.sync { accountID != nil }), onboarded \(queue.sync { onboarded })")
         let fresh = makeClient(cellular: allowCellular, region: region)
-        let verified: GlookoAccount
+        fresh.trustedDevice = queue.sync { storedEmail?.caseInsensitiveCompare(email) == .orderedSame ? trustedDevice(accountID) : nil }
+        // An attempt can wait for a code, so it only holds a password that is going to be saved anyway.
+        let attempt = SignInAttempt(client: fresh, email: email, password: rememberPassword ? password : nil, region: region, historyStart: historyStart,
+            rememberPassword: rememberPassword, insulinEnabled: insulinEnabled, allowCellular: allowCellular,
+            glucoseEnabled: glucoseEnabled, request: request, generation: generation)
+        queue.sync { pendingSignIn = nil }
         do {
             do { try await fresh.signIn(email: email, password: password) }
             catch GlookoError.credentialRejected(401, let tried?, let said) {
@@ -323,11 +329,63 @@ public final class GlookoService: Service {
                 }
                 throw GlookoError.credentialRejected(401, region: tried, glookoSays: said)
             }
-            verified = try await fresh.verifiedAccount(expectedEmail: email)
+            return try await finishSignIn(attempt)
+        } catch GlookoError.twoFactorRequired {
+            queue.sync { if signInRequest == request { pendingSignIn = attempt } }
+            GlookoLog.info("service", "Sign-in is waiting for a two-step verification code")
+            throw GlookoError.twoFactorRequired
         } catch {
             GlookoLog.error("service", "Sign-in failed: \(Self.logDescription(error))")
             throw error
         }
+    }
+
+    /// Finishes a sign-in that Glooko held for a two-step verification code.
+    @discardableResult
+    public func completeSignIn(code: String, trustDevice: Bool) async throws -> String {
+        let attempt = try waitingSignIn()
+        do { try await attempt.client.submitCode(code, email: attempt.email, trustDevice: trustDevice) }
+        catch {
+            GlookoLog.error("service", "Code not accepted: \(Self.logDescription(error))")
+            throw error
+        }
+        do { return try await finishSignIn(attempt) }
+        catch {
+            // The code is used up, so there's nothing left to verify or resend. Start again from the password.
+            queue.sync { if pendingSignIn?.request == attempt.request { pendingSignIn = nil } }
+            GlookoLog.error("service", "Sign-in failed after the code was accepted: \(Self.logDescription(error))")
+            throw error
+        }
+    }
+
+    /// Whether a sign-in can still take a code.
+    public var awaitsSignInCode: Bool { (try? waitingSignIn()) != nil }
+
+    public func resendSignInCode() async throws {
+        let attempt = try waitingSignIn()
+        try await attempt.client.resendCode(email: attempt.email)
+    }
+
+    private struct SignInAttempt {
+        let client: GlookoClient
+        let email: String, password: String?, region: GlookoRegion, historyStart: Date?
+        let rememberPassword: Bool, insulinEnabled: Bool, allowCellular: Bool, glucoseEnabled: Bool
+        let request: UUID, generation: UUID
+    }
+
+    private func waitingSignIn() throws -> SignInAttempt {
+        try queue.sync {
+            guard let pendingSignIn, pendingSignIn.request == signInRequest else { throw GlookoError.notSignedIn }
+            return pendingSignIn
+        }
+    }
+
+    private func finishSignIn(_ attempt: SignInAttempt) async throws -> String {
+        let fresh = attempt.client, email = attempt.email, password = attempt.password, region = attempt.region
+        let historyStart = attempt.historyStart, rememberPassword = attempt.rememberPassword
+        let insulinEnabled = attempt.insulinEnabled, allowCellular = attempt.allowCellular, glucoseEnabled = attempt.glucoseEnabled
+        let request = attempt.request, generation = attempt.generation
+        let verified = try await fresh.verifiedAccount(expectedEmail: email)
         try Task.checkCancellation()
         try queue.sync {
             guard !deleted, lifecycle == generation, signInRequest == request else {
@@ -349,6 +407,9 @@ public final class GlookoService: Service {
             try repository.save(owned)
             try credentials.set(rememberPassword ? password : nil, service: Self.passwordService(verified.id))
             try credentials.set(fresh.sessionCookie, service: Self.sessionService(verified.id))
+            try credentials.set(fresh.trustedDevice.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) },
+                                service: Self.trustedDeviceService(verified.id))
+            pendingSignIn = nil
             removeOwnedLegacyCredentials()
             history = owned; account = verified; accountID = verified.id; storedEmail = verified.email; self.region = region
             if carbs == nil { restoreCarbs(verified.id) }
@@ -376,7 +437,7 @@ public final class GlookoService: Service {
         "\(type(of: error)): \(GlookoClient.redact(String(describing: error)))"
     }
 
-    public func cancelSignIn() { GlookoLog.info("service", "Sign-in cancelled"); queue.sync { signInRequest = nil } }
+    public func cancelSignIn() { GlookoLog.info("service", "Sign-in cancelled"); queue.sync { signInRequest = nil; pendingSignIn = nil } }
 
     /// Disconnect keeps local history for reconnection. The UI offers a separate explicit erase action.
     public func completeDelete() {
@@ -388,14 +449,14 @@ public final class GlookoService: Service {
         GlookoLog.info("service", "Removing the Glooko service; erase local data \(eraseLocalData)")
         let keys = try queue.sync { () throws -> Set<String> in
             var keys = Set<String>()
-            if let accountID { keys.formUnion([Self.passwordService(accountID), Self.sessionService(accountID)]) }
+            if let accountID { keys.formUnion([Self.passwordService(accountID), Self.sessionService(accountID), Self.trustedDeviceService(accountID)]) }
             if ownsLegacyCredentials || eraseLocalData { keys.formUnion([Self.legacyPasswordService, Self.legacySessionService]) }
             if eraseLocalData {
                 for key in try repository.localAccountStorageKeys() {
-                    keys.formUnion(["GlookoService.\(key).Password", "GlookoService.\(key).Session"])
+                    keys.formUnion(["GlookoService.\(key).Password", "GlookoService.\(key).Session", "GlookoService.\(key).TrustedDevice"])
                 }
             }
-            deleted = true; onboarded = false; lifecycle = UUID(); signInRequest = nil
+            deleted = true; onboarded = false; lifecycle = UUID(); signInRequest = nil; pendingSignIn = nil
             cancelUploads(); client = nil
             return keys
         }
@@ -509,7 +570,8 @@ public final class GlookoService: Service {
             var reason: String?
             switch error {
             case GlookoError.credentialRejected: reason = GlookoClient.errorDescription(error)
-            case GlookoError.twoFactorRequired: reason = LocalizedString("Glooko now asks for a sign-in method Loop can't use.", comment: "Glooko sign-in reason: an unsupported sign-in method is required")
+            case GlookoError.twoFactorUnavailable: reason = GlookoClient.errorDescription(error)
+            case GlookoError.twoFactorRequired: reason = LocalizedString("Glooko wants a new two-step verification code.", comment: "Glooko sign-in reason: a verification code is needed")
             case ServiceError.signInRequired: reason = LocalizedString("The Glooko session has ended, and there's no saved password to sign in again automatically.", comment: "Glooko sign-in reason: the session ended without a saved password")
             case HistoryRepository.Failure.accountMismatch: reason = LocalizedString("Glooko no longer confirms this account. It may be restricted or closed, or another account may be signed in.", comment: "Glooko sign-in reason: the account couldn't be confirmed")
             default: break
@@ -552,6 +614,7 @@ public final class GlookoService: Service {
             GlookoLog.info("auth", "Signing in again with the saved password")
             let replacement = makeClient(cellular: saved.4, region: saved.5)
             observeRequests(replacement, generation: generation)
+            replacement.trustedDevice = trustedDevice(saved.1)
             try await replacement.signIn(email: email, password: password)
             verified = try await replacement.verifiedAccount(expectedID: saved.1, expectedEmail: saved.1 == nil ? email : nil)
             fresh = replacement
@@ -1512,6 +1575,11 @@ public final class GlookoService: Service {
     private static let legacySessionService = "GlookoServiceSession"
     private static func passwordService(_ id: String) -> String { "GlookoService.\(GlookoAccount(id: id, email: "").storageKey).Password" }
     private static func sessionService(_ id: String) -> String { "GlookoService.\(GlookoAccount(id: id, email: "").storageKey).Session" }
+    private static func trustedDeviceService(_ id: String) -> String { "GlookoService.\(GlookoAccount(id: id, email: "").storageKey).TrustedDevice" }
+    private func trustedDevice(_ accountID: String?) -> GlookoTrustedDevice? {
+        accountID.flatMap { try? credentials.get(Self.trustedDeviceService($0)) }
+            .flatMap { try? JSONDecoder().decode(GlookoTrustedDevice.self, from: Data($0.utf8)) }
+    }
 
     public enum ServiceError: Error, CustomStringConvertible {
         /// `waiting` is a normal hold, such as no pump yet. It shows in the status screen, not as an error.

@@ -31,6 +31,67 @@ final class AuthenticationTests: XCTestCase {
         XCTAssertFalse(log.contains("bytes, body keys"), "Sign-in logs must not expose the request size")
     }
 
+    func testTwoStepSignInSendsTheCodeAsTheWebsiteDoesAndRemembersTheDeviceOnlyWhenAsked() async throws {
+        var seen: [(String, String?, [String: Any])] = []
+        let c = client { request, _ in
+            let body = (try? JSONSerialization.jsonObject(with: AuthenticationProtocol.body(request)) as? [String: Any]) ?? [:]
+            seen.append(("\(request.httpMethod!) \(request.url!.path)", request.value(forHTTPHeaderField: "Cookie"), body))
+            let json = ["Content-Type": "application/json"]
+            switch request.url!.path {
+            case "/api/v3/users/sign_in":
+                if request.value(forHTTPHeaderField: "Cookie") == "remember_device=kept-value-never-log" {
+                    return (200, json.merging(["Set-Cookie": "_logbook-web_session=direct; Path=/; Secure"]) { $1 }, Data("{}".utf8))
+                }
+                return (200, json.merging(["Set-Cookie": "_logbook-web_session=provisional; Path=/; Secure"]) { $1 }, Data(#"{"two_fa_required":true}"#.utf8))
+            case "/api/v3/users/two_fa_validate_otp":
+                if body["otpAttempt"] as? String == "111111" { return (401, json, Data(#"{"code":"invalid","error":"Wrong code"}"#.utf8)) }
+                if body["otpAttempt"] as? String == "222222" { return (401, json, Data(#"{"code":"locked","error":"Locked"}"#.utf8)) }
+                return (200, json.merging(["Set-Cookie": "remember_device=kept-value-never-log; Path=/; Secure"]) { $1 }, Data("{}".utf8))
+            default: return (200, json, Data("{}".utf8))
+            }
+        }
+        let before = GlookoLog.lines.count
+        do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected a code request") }
+        catch GlookoError.twoFactorRequired { }
+        XCTAssertNil(c.sessionCookie, "A session waiting for its code isn't signed in")
+        do { try await c.submitCode("111111", email: "offline@example.test", trustDevice: true); XCTFail("Expected a wrong code") }
+        catch GlookoError.codeRejected(let said) { XCTAssertEqual(said?.contains("Wrong code"), true) }
+        do { try await c.submitCode("222222", email: "offline@example.test", trustDevice: true); XCTFail("Expected a lock") }
+        catch GlookoError.codeLocked { }
+        XCTAssertNil(c.sessionCookie); XCTAssertNil(c.trustedDevice)
+        try await c.resendCode(email: "offline@example.test")
+        try await c.submitCode("345678", email: "offline@example.test", trustDevice: true)
+        XCTAssertEqual(c.sessionCookie, "_logbook-web_session=provisional", "Glooko authorises the session it was holding")
+        XCTAssertEqual(c.trustedDevice, .init(host: "eu.glooko.test", cookie: "remember_device=kept-value-never-log"))
+        XCTAssertEqual(seen.map(\.0), ["POST /api/v3/users/sign_in", "POST /api/v3/users/two_fa_validate_otp", "POST /api/v3/users/two_fa_validate_otp",
+                                      "PUT /api/v3/users/resend_2fa_otp", "POST /api/v3/users/two_fa_validate_otp"])
+        XCTAssertTrue(seen.dropFirst().allSatisfy { $0.1 == "_logbook-web_session=provisional" })
+        XCTAssertEqual(Set(seen[4].2.keys), ["email", "otpAttempt", "rememberMe", "locale"])
+        XCTAssertEqual(seen[4].2["rememberMe"] as? Bool, true)
+        XCTAssertEqual(Set(seen[3].2.keys), ["email", "locale"])
+        do { try await c.submitCode("345678", email: "offline@example.test", trustDevice: true); XCTFail("Nothing is waiting") }
+        catch GlookoError.notSignedIn { }
+
+        _ = try await c.signIn(email: "offline@example.test", password: secret)
+        XCTAssertEqual(c.sessionCookie, "_logbook-web_session=direct", "A remembered device isn't asked again")
+        // A device remembered by one host is never offered to another.
+        c.trustedDevice = .init(host: "global.glooko.test", cookie: "remember_device=kept-value-never-log")
+        do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected a code request") }
+        catch GlookoError.twoFactorRequired { }
+        XCTAssertNil(seen.last?.1)
+        let log = GlookoLog.lines.dropFirst(before).joined(separator: "\n")
+        for hidden in ["111111", "222222", "345678", "kept-value-never-log", "provisional", secret, "offline@example.test"] {
+            XCTAssertFalse(log.contains(hidden), "Logged \(hidden)")
+        }
+    }
+
+    func testACodeRequestWithNoSessionNeverStartsTheCodeStep() async throws {
+        let c = client { _, _ in (200, ["Content-Type": "application/json"], Data(#"{"two_fa_required":true}"#.utf8)) }
+        do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected a failure") }
+        catch GlookoError.twoFactorUnavailable { }
+        XCTAssertEqual(AuthenticationProtocol.count, 1, "The password isn't tried again")
+    }
+
     func testSignInLoggingHandlesDuplicateEscapedSyntaxSecretsNestedObjectsAndSuccessfulBodies() async throws {
         // Password equal to email must not crash; a password matching JSON syntax must not break JSON parsing;
         // JSON-escaped secrets must still be scrubbed; nested objects under readable keys must not expose PII.

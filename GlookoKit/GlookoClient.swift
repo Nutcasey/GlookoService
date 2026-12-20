@@ -50,6 +50,13 @@ public enum GlookoRegion: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// What Glooko set when told not to ask a device for a code again. It only ever goes back to the host that set it.
+public struct GlookoTrustedDevice: Codable, Equatable, Sendable {
+    public var host: String
+    public var cookie: String
+    public init(host: String, cookie: String) { self.host = host; self.cookie = cookie }
+}
+
 /// Glooko's patient-app session API, as observed from Glooko iOS 6.17.2 traffic. It is undocumented, so every
 /// write is confirmed by reading it back.
 /// Writes are upserts keyed on a client-generated `guid`; a delete is the same record with `softDeleted: 1`.
@@ -77,6 +84,18 @@ public final class GlookoClient: @unchecked Sendable {
     public var sessionCookie: String? {
         get { lock.lock(); defer { lock.unlock() }; return cookie }
         set { lock.lock(); defer { lock.unlock() }; cookie = newValue }
+    }
+    /// A sign-in Glooko is holding until its two-step verification code is entered.
+    private var challenge: (host: String, cookie: String)?
+    private var trusted: GlookoTrustedDevice?
+    /// Goes with later sign-ins, so Glooko doesn't ask this device for a code again.
+    public var trustedDevice: GlookoTrustedDevice? {
+        get { lock.lock(); defer { lock.unlock() }; return trusted }
+        set { lock.lock(); defer { lock.unlock() }; trusted = newValue }
+    }
+    private var pendingChallenge: (host: String, cookie: String)? {
+        get { lock.lock(); defer { lock.unlock() }; return challenge }
+        set { lock.lock(); defer { lock.unlock() }; challenge = newValue }
     }
     private var traceObserver: (@Sendable (GlookoRequestTrace) -> Void)?
     public var requestObserver: (@Sendable (GlookoRequestTrace) -> Void)? {
@@ -120,6 +139,8 @@ public final class GlookoClient: @unchecked Sendable {
             ("/api/v3/users/sign_in", ["user": ["email": email, "password": password]]),
             ("/api/v2/users/sign_in", ["userLogin": ["email": email, "password": password]]),
         ]
+        pendingChallenge = nil
+        let device = trustedDevice
         for host in region.signInHosts {
             for (path, body) in attempts {
                 try Task.checkCancellation()
@@ -128,7 +149,7 @@ public final class GlookoClient: @unchecked Sendable {
                 do {
                     result = try await send("POST", host: host, path: path,
                                             body: try JSONSerialization.data(withJSONObject: body), authenticated: false,
-                                            redacting: secrets)
+                                            headers: device?.host == host ? ["Cookie": device!.cookie] : [:], redacting: secrets)
                 } catch {
                     if Task.isCancelled { GlookoLog.info("sign-in", "Cancelled"); throw CancellationError() }
                     let failure = error as NSError
@@ -149,7 +170,13 @@ public final class GlookoClient: @unchecked Sendable {
                     "; body \(GlookoLog.sanitisedBody(result.body, contentType: result.contentType, secrets: secrets))" : ""
                 // MFA can issue a provisional cookie. It is not an authorised session.
                 if Self.twoFactorRequired(result.body) {
-                    GlookoLog.error("sign-in", "Glooko asked for two-step verification, which Loop can't do\(twoHundredBody)")
+                    // A code can only be checked against the session Glooko started for it.
+                    guard let waiting = usableCookie else {
+                        GlookoLog.error("sign-in", "Glooko asked for a two-step verification code without starting a session for it\(twoHundredBody)")
+                        throw GlookoError.twoFactorUnavailable
+                    }
+                    pendingChallenge = (host, "\(waiting.name)=\(waiting.value)")
+                    GlookoLog.info("sign-in", "Glooko asked for a two-step verification code\(twoHundredBody)")
                     throw GlookoError.twoFactorRequired
                 }
                 if (200..<300).contains(result.status), jsonResponse, let cookie = usableCookie {
@@ -171,6 +198,58 @@ public final class GlookoClient: @unchecked Sendable {
         }
         GlookoLog.error("sign-in", "Every option failed: \(failures.joined(separator: " | "))")
         throw GlookoError.signInFailed(failures)
+    }
+
+    // MARK: Two-step verification
+
+    /// Finishes a sign-in with the code Glooko sent, using the request Glooko's own website makes.
+    public func submitCode(_ code: String, email: String, trustDevice: Bool) async throws {
+        let result = try await twoStep("POST", "/api/v3/users/two_fa_validate_otp",
+                                       ["email": email, "otpAttempt": code, "rememberMe": trustDevice, "locale": "en"],
+                                       secrets: [(code, "<code>"), (email, "<email>")])
+        guard !Self.twoFactorRequired(result.body), let challenge = pendingChallenge else { throw GlookoError.codeRejected(glookoSays: nil) }
+        sessionCookie = challenge.cookie
+        if trustDevice {
+            let kept = result.setCookies.filter { cookie in
+                cookie.name != Self.sessionCookieName && !cookie.value.isEmpty && (cookie.expiresDate.map { $0 > Date() } ?? true)
+            }
+            trustedDevice = kept.isEmpty ? nil : .init(host: challenge.host, cookie: kept.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
+            GlookoLog.info("sign-in", "Asked Glooko not to ask again; it set \(kept.count) device cookie(s)")
+        } else {
+            trustedDevice = nil
+        }
+        pendingChallenge = nil
+        GlookoLog.info("sign-in", "Two-step verification accepted")
+    }
+
+    /// Asks Glooko to send another code.
+    public func resendCode(email: String) async throws {
+        _ = try await twoStep("PUT", "/api/v3/users/resend_2fa_otp", ["email": email, "locale": "en"], secrets: [(email, "<email>")])
+        GlookoLog.info("sign-in", "Glooko accepted the request for a new code")
+    }
+
+    private func twoStep(_ method: String, _ path: String, _ body: [String: Any], secrets: [(String, String)]) async throws -> HTTPResult {
+        guard let challenge = pendingChallenge else {
+            GlookoLog.error("sign-in", "No sign-in is waiting for a code")
+            throw GlookoError.notSignedIn
+        }
+        let result = try await send(method, host: challenge.host, path: path,
+                                    body: try JSONSerialization.data(withJSONObject: body), authenticated: false,
+                                    headers: ["Cookie": challenge.cookie], redacting: secrets)
+        // Glooko may replace the waiting session with each answer.
+        if let next = result.setCookies.last(where: { $0.name == Self.sessionCookieName && !$0.value.isEmpty }) {
+            pendingChallenge = (challenge.host, "\(next.name)=\(next.value)")
+        }
+        guard (200..<300).contains(result.status) else {
+            if let busy = Self.unavailable(result.status) { throw busy }
+            if (500..<600).contains(result.status) {
+                throw GlookoError.requestRejected(String(format: LocalizedString("Glooko couldn't check the code (HTTP %ld). Try again.", comment: "Glooko error: the server failed while checking a verification code. The parameter is the HTTP status code."), result.status))
+            }
+            let answer = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any]
+            if answer?["code"] as? String == "locked" { throw GlookoError.codeLocked }
+            throw GlookoError.codeRejected(glookoSays: GlookoLog.readableMessage(result.body, secrets: secrets))
+        }
+        return result
     }
 
     /// Asks Glooko which region holds an email's account, sending only a SHA-256 hash of the address.
@@ -370,17 +449,26 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, @unchecke
 }
 
 public enum GlookoError: Error, CustomStringConvertible {
-    case signInFailed([String]), twoFactorRequired, notSignedIn, badURL(String), invalidResource, invalidResponse
+    case signInFailed([String]), twoFactorRequired, twoFactorUnavailable, codeLocked, notSignedIn, badURL(String), invalidResource, invalidResponse
     case authenticationRequired(Int), requestRejected(String), entriesRefused(status: Int, detail: String), carbsRefused(status: Int)
     /// Glooko refused the email and password, or the account. `glookoSays` is Glooko's own message, with the
     /// email and password taken out.
     case credentialRejected(Int, region: GlookoRegion?, glookoSays: String?)
     /// Refused in the chosen region, and Glooko lists the email in another one.
     case listedInAnotherRegion(tried: GlookoRegion, listed: GlookoRegion)
+    case codeRejected(glookoSays: String?)
     public var description: String {
         switch self {
         case .signInFailed(let f): return LocalizedString("Sign-in failed:", comment: "Glooko error: heading before the reasons sign-in failed") + "\n  " + f.joined(separator: "\n  ")
-        case .twoFactorRequired: return LocalizedString("This Glooko account uses two-step verification, which Loop can't use yet.", comment: "Glooko error: the account needs two-step verification")
+        case .twoFactorRequired: return LocalizedString("This Glooko account uses two-step verification. Enter the code Glooko sent you.", comment: "Glooko error: the account needs two-step verification")
+        case .twoFactorUnavailable: return LocalizedString("Glooko asked for a two-step verification code but didn't start a session to check it against. Try signing in again.", comment: "Glooko error: two-step sign-in couldn't start")
+        case .codeLocked: return LocalizedString("Glooko has locked two-step verification after too many attempts. Wait a while, then sign in again.", comment: "Glooko error: too many wrong verification codes")
+        case .codeRejected(let said):
+            var text = LocalizedString("Glooko didn't accept that code.", comment: "Glooko error: wrong or expired verification code")
+            if let said, !said.isEmpty {
+                text += " " + String(format: LocalizedString("Glooko says: “%@”", comment: "Glooko error: Glooko's own words about a refused sign-in. The parameter is Glooko's message."), said)
+            }
+            return text
         case .notSignedIn: return LocalizedString("Sign in to Glooko again.", comment: "Glooko error: the user must sign in again")
         case .badURL(let p): return "Bad URL path \(p)"
         case .invalidResource: return "Invalid Glooko resource name"

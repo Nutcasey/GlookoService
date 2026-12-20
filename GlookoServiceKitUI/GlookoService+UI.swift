@@ -51,17 +51,21 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
             self.signInCancelled = false
             let candidate = self.service ?? GlookoService()
             self.pendingService = candidate
+            // Held by the screen itself: on dismissal this coordinator can be gone before the screen disappears.
+            model?.abandon = { [weak candidate] in candidate?.cancelSignIn() }
             _ = try await candidate.signIn(email: email, password: password, region: region, historyStart: historyStart, rememberPassword: remember, insulinEnabled: insulin, allowCellular: cellular, glucoseEnabled: glucose)
-            try Task.checkCancellation()
-            guard !self.signInCancelled else { throw CancellationError() }
-            model?.finished = true
-            self.pendingService = nil
-            if self.service == nil {
-                self.service = candidate
-                self.serviceOnboardingDelegate?.serviceOnboarding(didCreateService: candidate)
-                self.serviceOnboardingDelegate?.serviceOnboarding(didOnboardService: candidate)
-                self.completionDelegate?.completionNotifyingDidComplete(self)
-            } else { self.setViewControllers([self.statusController()], animated: true) }
+            try self.signedIn(candidate, model: model)
+        }
+        model.verifyCode = { [weak self, weak model] code, trustDevice in
+            guard let self, let candidate = self.pendingService else { throw GlookoError.notSignedIn }
+            self.signInCancelled = false
+            _ = try await candidate.completeSignIn(code: code, trustDevice: trustDevice)
+            try self.signedIn(candidate, model: model)
+        }
+        model.awaitingCode = { [weak self] in self?.pendingService?.awaitsSignInCode ?? false }
+        model.resendCode = { [weak self] in
+            guard let candidate = self?.pendingService else { throw GlookoError.notSignedIn }
+            try await candidate.resendSignInCode()
         }
         model.cancelled = { [weak self] in
             guard let self else { return }
@@ -75,6 +79,19 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
         let controller = UIHostingController(rootView: SignInView(model: model))
         controller.title = GlookoService.localizedTitle
         return controller
+    }
+
+    private func signedIn(_ candidate: GlookoService, model: SignInModel?) throws {
+        try Task.checkCancellation()
+        guard !signInCancelled else { throw CancellationError() }
+        model?.finished = true
+        pendingService = nil
+        if service == nil {
+            service = candidate
+            serviceOnboardingDelegate?.serviceOnboarding(didCreateService: candidate)
+            serviceOnboardingDelegate?.serviceOnboarding(didOnboardService: candidate)
+            completionDelegate?.completionNotifyingDidComplete(self)
+        } else { setViewControllers([statusController()], animated: true) }
     }
 
     private func statusController() -> UIViewController {
@@ -112,6 +129,15 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     @Published var sharingLog = false
     /// Glooko's website for the region, offered after a refusal so the email and password can be checked there.
     @Published var website: URL?
+    /// Glooko accepted the password and is waiting for its two-step verification code.
+    @Published var codeNeeded = false
+    @Published var code = ""
+    @Published var trustDevice = false
+    @Published var codeResent = false
+    var verifyCode: @MainActor (String, Bool) async throws -> Void = { _, _ in }
+    var resendCode: @MainActor () async throws -> Void = {}
+    var awaitingCode: @MainActor () -> Bool = { false }
+    var abandon: () -> Void = {}
     let askForStart: Bool
     var signIn: @MainActor (String, String, GlookoRegion, Date?, Bool, Bool, Bool, Bool) async throws -> Void = { _, _, _, _, _, _, _, _ in }
     var cancelled: () -> Void = {}
@@ -128,7 +154,7 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     func submit() {
         guard !busy else { return }
         busy = true; error = nil; website = nil
-        finished = false
+        finished = false; codeNeeded = false; code = ""; codeResent = false
         let action = signIn
         let email = self.email.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = password
@@ -140,7 +166,10 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
         task = Task { [weak self] in
             do { try await action(email, secret, region, start, remember, insulin, cellular, glucose) }
             catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled, case GlookoError.twoFactorRequired = error {
+                    GlookoLog.info("screen", "Asking for the two-step verification code")
+                    self?.codeNeeded = true
+                } else if !Task.isCancelled {
                     GlookoLog.error("screen", "Sign-in screen shows: \(GlookoClient.redact(String(describing: error)))")
                     self?.error = String(describing: error)
                     switch error {
@@ -155,14 +184,48 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
         }
     }
 
+    func submitCode() {
+        let value = code.filter(\.isNumber)
+        guard !busy, !value.isEmpty else { return }
+        busy = true; error = nil; codeResent = false; finished = false
+        let action = verifyCode, trust = trustDevice
+        GlookoLog.info("screen", "Verify tapped; don't ask again \(trust)")
+        run { try await action(value, trust) }
+    }
+
+    func requestNewCode() {
+        guard !busy else { return }
+        busy = true; error = nil; codeResent = false
+        let action = resendCode
+        GlookoLog.info("screen", "New code requested")
+        run { [weak self] in try await action(); self?.codeResent = true }
+    }
+
+    private func run(_ work: @escaping @MainActor () async throws -> Void) {
+        task = Task { [weak self] in
+            do { try await work() }
+            catch {
+                if !Task.isCancelled {
+                    GlookoLog.error("screen", "Sign-in screen shows: \(GlookoClient.redact(String(describing: error)))")
+                    self?.error = String(describing: error)
+                    // Nothing is waiting for a code any more, so start again with the password.
+                    if self?.awaitingCode() != true { self?.codeNeeded = false }
+                }
+            }
+            self?.code = ""
+            self?.busy = false
+            self?.task = nil
+        }
+    }
+
     func cancel() {
         GlookoLog.info("screen", "Sign-in screen cancelled")
-        task?.cancel(); task = nil; password = ""; busy = false
+        task?.cancel(); task = nil; password = ""; code = ""; codeNeeded = false; busy = false
         cancelled()
     }
     func disappeared() {
         password = ""
-        if busy && !finished { cancel() }
+        if (busy || codeNeeded) && !finished { abandon(); cancel() }
     }
 }
 
@@ -170,33 +233,8 @@ struct SignInView: View {
     @ObservedObject var model: SignInModel
     var body: some View {
         Form {
-            Section(header: Text(LocalizedString("Glooko account", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Use the email address and password you sign in to Glooko with. Glooko keeps each region's accounts on separate servers, so choose the region your account was created in.", comment: "Glooko settings: section footer"))) {
-                Picker(LocalizedString("Region", comment: "Glooko settings: picker title"), selection: $model.region) {
-                    ForEach(GlookoRegion.allCases, id: \.self) { Text($0.localizedName).tag($0) }
-                }.disabled(model.busy).accessibilityIdentifier("glooko-region")
-                TextField(LocalizedString("Email", comment: "Glooko settings: text field placeholder"), text: $model.email).textContentType(.username).keyboardType(.emailAddress)
-                    .autocapitalization(.none).disableAutocorrection(true).disabled(model.busy)
-                    .accessibilityIdentifier("glooko-email")
-                SecureField(LocalizedString("Password", comment: "Glooko settings: text field placeholder"), text: $model.password).textContentType(.password).disabled(model.busy)
-                    .accessibilityIdentifier("glooko-password")
-            }
-            Section(footer: Text(LocalizedString("Loop normally keeps only your Glooko session, so you sign in again when it expires. If you save the password, it is kept in this iPhone's Keychain and used to sign in again for you.", comment: "Glooko settings: section footer"))) {
-                Toggle(LocalizedString("Save password on this iPhone", comment: "Glooko settings: switch title"), isOn: $model.rememberPassword).disabled(model.busy)
-                    .accessibilityIdentifier("glooko-remember-password")
-            }
-            Section(header: Text(LocalizedString("What to send", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Carbs entered in Loop are always sent. Insulin appears in Glooko named by kind and insulin, such as ‘Automatic bolus · Novolog via Loop’. Glucose appears as Abbott/CSV data, even from a Dexcom. Simulator data is never sent, and nothing in Loop's therapy settings changes.", comment: "Glooko settings: section footer"))) {
-                Toggle(LocalizedString("Insulin", comment: "Glooko settings: switch title"), isOn: $model.insulinEnabled).disabled(model.busy).accessibilityIdentifier("glooko-insulin-enabled")
-                Toggle(LocalizedString("Glucose", comment: "Glooko settings: switch title"), isOn: $model.glucoseEnabled).disabled(model.busy).accessibilityIdentifier("glooko-glucose-enabled")
-            }
-            Section(footer: Text(LocalizedString("Without mobile data, Loop waits for Wi-Fi before sending.", comment: "Glooko settings: section footer"))) {
-                Toggle(LocalizedString("Use mobile data", comment: "Glooko settings: switch title"), isOn: $model.allowCellular).disabled(model.busy)
-            }
-            if model.askForStart {
-                Section(footer: Text(LocalizedString("Loop can send up to 7 days of history. If this account was connected before, sending carries on from where it stopped.", comment: "Glooko settings: section footer"))) {
-                    DatePicker(LocalizedString("Send history from", comment: "Glooko settings: date picker title"), selection: $model.historyStart, in: Date().addingTimeInterval(-7 * 86400)...Date())
-                        .disabled(model.busy).accessibilityIdentifier("glooko-history-start")
-                }
-            }
+            // The code step replaces the form, so it can't be left off screen below it.
+            if model.codeNeeded { codeSection } else { accountSections }
             if let error = model.error {
                 Section(footer: Text(LocalizedString("The log shows each step of the sign-in and Glooko's answers. Email addresses are masked, and passwords are never included. Check it before you share it.", comment: "Glooko settings: footer below the button that shares the sign-in log"))) {
                     GlookoWarning(text: error)
@@ -209,14 +247,63 @@ struct SignInView: View {
                 }
             }
             Section {
-                Button(model.busy ? LocalizedString("Signing in…", comment: "Glooko settings: button title") : LocalizedString("Sign in", comment: "Glooko settings: button title")) { model.submit() }
-                    .disabled(model.busy || model.email.isEmpty || model.password.isEmpty).accessibilityIdentifier("glooko-sign-in")
+                if !model.codeNeeded {
+                    Button(model.busy ? LocalizedString("Signing in…", comment: "Glooko settings: button title") : LocalizedString("Sign in", comment: "Glooko settings: button title")) { model.submit() }
+                        .disabled(model.busy || model.email.isEmpty || model.password.isEmpty).accessibilityIdentifier("glooko-sign-in")
+                }
                 Button(LocalizedString("Cancel", comment: "Glooko settings: button title"), role: .cancel) { model.cancel() }
             }
         }
         .onDisappear { model.disappeared() }
         .sheet(isPresented: $model.sharingLog) {
             GlookoShareSheet(text: GlookoLog.export(header: GlookoServiceCoordinator.environment))
+        }
+    }
+
+    @ViewBuilder private var codeSection: some View {
+        Section(header: Text(LocalizedString("Two-step verification", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Enter the 6-digit code Glooko emailed to you. Unless you tell Glooko not to ask again on this iPhone, you'll need a new code whenever your Glooko session ends, and nothing is sent until you sign in.", comment: "Glooko settings: section footer"))) {
+            TextField(LocalizedString("6-digit code", comment: "Glooko settings: text field placeholder"), text: $model.code)
+                .textContentType(.oneTimeCode).keyboardType(.numberPad).disabled(model.busy)
+                .accessibilityIdentifier("glooko-code")
+            Toggle(LocalizedString("Don't ask again on this iPhone", comment: "Glooko settings: switch title"), isOn: $model.trustDevice).disabled(model.busy)
+                .accessibilityIdentifier("glooko-trust-device")
+            Button(LocalizedString("Verify code", comment: "Glooko settings: button title")) { model.submitCode() }
+                .disabled(model.busy || model.code.filter(\.isNumber).count != 6).accessibilityIdentifier("glooko-verify-code")
+            Button(LocalizedString("Send a new code", comment: "Glooko settings: button title")) { model.requestNewCode() }
+                .disabled(model.busy).accessibilityIdentifier("glooko-resend-code")
+            if model.codeResent {
+                Text(LocalizedString("Glooko has been asked to send a new code.", comment: "Glooko settings: confirmation after asking for another code"))
+            }
+        }
+    }
+
+    @ViewBuilder private var accountSections: some View {
+        Section(header: Text(LocalizedString("Glooko account", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Use the email address and password you sign in to Glooko with. Glooko keeps each region's accounts on separate servers, so choose the region your account was created in.", comment: "Glooko settings: section footer"))) {
+            Picker(LocalizedString("Region", comment: "Glooko settings: picker title"), selection: $model.region) {
+                ForEach(GlookoRegion.allCases, id: \.self) { Text($0.localizedName).tag($0) }
+            }.disabled(model.busy).accessibilityIdentifier("glooko-region")
+            TextField(LocalizedString("Email", comment: "Glooko settings: text field placeholder"), text: $model.email).textContentType(.username).keyboardType(.emailAddress)
+                .autocapitalization(.none).disableAutocorrection(true).disabled(model.busy)
+                .accessibilityIdentifier("glooko-email")
+            SecureField(LocalizedString("Password", comment: "Glooko settings: text field placeholder"), text: $model.password).textContentType(.password).disabled(model.busy)
+                .accessibilityIdentifier("glooko-password")
+        }
+        Section(footer: Text(LocalizedString("Loop normally keeps only your Glooko session, so you sign in again when it expires. If you save the password, it is kept in this iPhone's Keychain and used to sign in again for you.", comment: "Glooko settings: section footer"))) {
+            Toggle(LocalizedString("Save password on this iPhone", comment: "Glooko settings: switch title"), isOn: $model.rememberPassword).disabled(model.busy)
+                .accessibilityIdentifier("glooko-remember-password")
+        }
+        Section(header: Text(LocalizedString("What to send", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Carbs entered in Loop are always sent. Insulin appears in Glooko named by kind and insulin, such as ‘Automatic bolus · Novolog via Loop’. Glucose appears as Abbott/CSV data, even from a Dexcom. Simulator data is never sent, and nothing in Loop's therapy settings changes.", comment: "Glooko settings: section footer"))) {
+            Toggle(LocalizedString("Insulin", comment: "Glooko settings: switch title"), isOn: $model.insulinEnabled).disabled(model.busy).accessibilityIdentifier("glooko-insulin-enabled")
+            Toggle(LocalizedString("Glucose", comment: "Glooko settings: switch title"), isOn: $model.glucoseEnabled).disabled(model.busy).accessibilityIdentifier("glooko-glucose-enabled")
+        }
+        Section(footer: Text(LocalizedString("Without mobile data, Loop waits for Wi-Fi before sending.", comment: "Glooko settings: section footer"))) {
+            Toggle(LocalizedString("Use mobile data", comment: "Glooko settings: switch title"), isOn: $model.allowCellular).disabled(model.busy)
+        }
+        if model.askForStart {
+            Section(footer: Text(LocalizedString("Loop can send up to 7 days of history. If this account was connected before, sending carries on from where it stopped.", comment: "Glooko settings: section footer"))) {
+                DatePicker(LocalizedString("Send history from", comment: "Glooko settings: date picker title"), selection: $model.historyStart, in: Date().addingTimeInterval(-7 * 86400)...Date())
+                    .disabled(model.busy).accessibilityIdentifier("glooko-history-start")
+            }
         }
     }
 }
