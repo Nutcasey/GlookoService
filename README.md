@@ -227,6 +227,8 @@ Read the counts, not just the tick. *All insulin sent by Loop matches Glooko* wi
 
 The share button exports a diagnostic report. It contains health-data times, counts and errors, so check it before you share it.
 
+Loop's own diagnostic report (**Report a Problem → Share a Diagnostic Report**, or **Issue Report** in older versions) has a Glooko section too, with the sign-in state and region, what is waiting or refused, errors and recent activity. That section leaves out your email address, and it doesn't include the detailed log below.
+
 ### Detailed log
 
 GlookoService also keeps a detailed log while Loop runs. It records each step of signing in, every request and its result, Glooko's answer to any request that fails, account checks, uploads and alerts. Email addresses are masked, and passwords, session cookies, request contents and successful answers are never logged.

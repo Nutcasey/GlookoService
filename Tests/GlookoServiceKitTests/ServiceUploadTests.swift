@@ -64,6 +64,12 @@ final class ServiceUploadTests: XCTestCase {
                                          deleted: carb.operation == .delete ? [carb] : [])
     }
 
+    /// Changes `TimeZone.current`, which setting `NSTimeZone.default` does not.
+    private func useZone(_ zone: String?) {
+        if let zone { setenv("TZ", zone, 1) } else { unsetenv("TZ") }
+        NSTimeZone.resetSystemTimeZone()
+    }
+
     private func eventually(timeout: TimeInterval = 5, _ predicate: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while !predicate(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
@@ -213,6 +219,11 @@ final class ServiceUploadTests: XCTestCase {
         try await eventually(timeout: 15) { boluses() == [1, 2, 3, 5, 6, 7] }
         try await eventually { service.status.lastError?.contains("Glooko refused 1 insulin entry.") == true }
         XCTAssertNotNil(service.diagnostics.state.events.first { $0.category == "insulin error" && $0.message.hasPrefix("Glooko refused the bolus at ") })
+        let report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 1,"), report)
+        XCTAssertTrue(report.contains("* lastError: Glooko refused 1 insulin entry."), report)
+        XCTAssertTrue(report.contains("insulin error: Glooko refused the bolus at "), report)
+        XCTAssertFalse(report.contains("offline@example.test"), report)
 
         OfflineGlooko.refuseInsulinEntries(worth: nil)
         await service.uploadIfNeeded(force: true)
@@ -295,10 +306,6 @@ final class ServiceUploadTests: XCTestCase {
     /// on demand, so the system zone changes from UTC+1 to UTC between two pages instead.
     func testTheRepeatedHourAndAnotherSourcesReadingAreSkippedWithoutStallingGlucose() async throws {
         let saved = getenv("TZ").map { String(cString: $0) }
-        func useZone(_ zone: String?) {
-            if let zone { setenv("TZ", zone, 1) } else { unsetenv("TZ") }
-            NSTimeZone.resetSystemTimeZone()
-        }
         defer { useZone(saved) }
         let first = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 3600) * 3600 - 6 * 3600 + 1200) // 20 past the hour, at UTC+1
         let fallBack = first.addingTimeInterval(2400)
@@ -408,9 +415,9 @@ final class ServiceUploadTests: XCTestCase {
         let clock = DateFormatter(); clock.locale = Locale(identifier: "en_US_POSIX"); clock.timeZone = TimeZone(secondsFromGMT: 0); clock.dateFormat = "dd-MM-yyyy HH:mm"
         OfflineGlooko.storeGlucose(at: clock.string(from: start), mgdl: 120)
         OfflineGlooko.rejectGlucoseFiles(true)
-        let saved = NSTimeZone.default
-        NSTimeZone.default = TimeZone(secondsFromGMT: 0)!
-        defer { NSTimeZone.default = saved }
+        let saved = getenv("TZ").map { String(cString: $0) }
+        useZone("UTC")
+        defer { useZone(saved) }
         try await service.uploadGlucoseData([sensor("present", 120), sensor("refused", 121, at: 300)])
         try await service.uploadGlucoseData([])
         try await eventually { service.status.glucoseError?.contains("Glooko refused 1 reading.") == true }
@@ -741,6 +748,20 @@ final class ServiceUploadTests: XCTestCase {
         OfflineGlooko.refuseFoods(grams: nil)
         await service.uploadIfNeeded(force: true)
         try await eventually(timeout: 15) { OfflineGlooko.storedGrams == [11, 12, 13, 14, 15] && service.status.carbError == nil }
+    }
+
+    func testTheIssueReportStopsCountingARefusedEntryOnceItsEditIsSent() async throws {
+        let service = try await signedIn()
+        OfflineGlooko.refuseFoods(grams: 13)
+        try await stage(carb(13), in: service)
+        try await eventually(timeout: 15) { service.status.carbError?.contains("Glooko refused 1 carb entry.") == true }
+        var report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 0, carbs 1, glucose 0"), report)
+
+        try await stage(carb(16, version: 2, operation: .update), in: service)
+        try await eventually(timeout: 15) { service.summary.pendingCarbs == 0 && OfflineGlooko.storedGrams == [16] }
+        report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 0, carbs 0, glucose 0"), report)
     }
 
     func testAWriteTheDataHostFailsIsAcceptedByTheAppHost() async throws {
