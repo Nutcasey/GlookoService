@@ -750,6 +750,20 @@ final class ServiceUploadTests: XCTestCase {
         try await eventually(timeout: 15) { OfflineGlooko.storedGrams == [11, 12, 13, 14, 15] && service.status.carbError == nil }
     }
 
+    func testTheIssueReportStopsCountingARefusedEntryOnceItsEditIsSent() async throws {
+        let service = try await signedIn()
+        OfflineGlooko.refuseFoods(grams: 13)
+        try await stage(carb(13), in: service)
+        try await eventually(timeout: 15) { service.status.carbError?.contains("Glooko refused 1 carb entry.") == true }
+        var report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 0, carbs 1, glucose 0"), report)
+
+        try await stage(carb(16, version: 2, operation: .update), in: service)
+        try await eventually(timeout: 15) { service.summary.pendingCarbs == 0 && OfflineGlooko.storedGrams == [16] }
+        report = String(reflecting: service)
+        XCTAssertTrue(report.contains("* refused, waiting to retry: insulin 0, carbs 0, glucose 0"), report)
+    }
+
     func testAWriteTheDataHostFailsIsAcceptedByTheAppHost() async throws {
         let service = try await signedIn()
         OfflineGlooko.failWrites(on: "eu.api.glooko.com", status: 500)

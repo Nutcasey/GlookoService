@@ -873,8 +873,13 @@ public final class GlookoService: Service {
     }
 
     /// Called on the state queue.
+    private var refusedInsulin: [InsulinOutbox.Entry] { insulin?.due.filter { insulinHeld.contains($0.guid) } ?? [] }
+    /// Called on the state queue.
+    private var refusedCarbs: [SourceCarb] { carbs?.due.filter { carbHeld.contains(Self.holdKey($0)) } ?? [] }
+
+    /// Called on the state queue.
     private var insulinRefusalMessage: String? {
-        let held = insulin?.due.filter { insulinHeld.contains($0.guid) } ?? []
+        let held = refusedInsulin
         if held.isEmpty { return nil }
         // A kind refused outright is said as such: counting only the few tried so far would understate it.
         let outright = [InsulinOutbox.Kind.bolus, .basal].compactMap { kind -> String? in
@@ -893,7 +898,7 @@ public final class GlookoService: Service {
 
     /// Called on the state queue.
     private func carbRefusalMessage(status: Int?) -> String? {
-        let count = carbs?.due.filter { carbHeld.contains(Self.holdKey($0)) }.count ?? 0
+        let count = refusedCarbs.count
         if count == 0 { return nil }
         if let status {
             return String(format: LocalizedString("Glooko is refusing carb entries (HTTP %ld). They're kept and tried again, and everything else keeps sending.", comment: "Glooko status: every carb entry tried was refused. The parameter is the HTTP status code."), status)
@@ -1722,17 +1727,20 @@ extension GlookoService: CustomDebugStringConvertible {
     /// Called on the state queue.
     private func reportLines() -> [String] {
         func time(_ date: Date?) -> String { date.map(GlookoClient.isoTimestamp) ?? "-" }
+        let refused = refusedInsulin
+        let kindsRefused = insulinKindsRefused.filter { kind, _ in refused.contains { $0.kind == kind } }
+            .map { "\($0.key.rawValue) (HTTP \($0.value))" }.sorted()
         var lines = [
             "## GlookoService",
             "* onboarded: \(onboarded), signed in: \(accountID != nil), region: \(region.rawValue)",
             "* sign-in needed: \(syncHealth.authenticationRequired.map { GlookoClient.redact($0) } ?? "no")",
             "* insulin: \(insulinEnabled), glucose: \(glucoseEnabled), mobile data: \(allowCellular)",
             "* pending: insulin \(insulin?.due.count ?? 0), carbs \(carbs?.due.count ?? 0), glucose \(glucose?.due.count ?? 0)",
-            "* refused, waiting to retry: insulin \(insulinHeld.count), carbs \(carbHeld.count), glucose \(glucose?.rejected.count ?? 0)",
-            "* insulin kinds refused: \(insulinKindsRefused.map { "\($0.key.rawValue) (HTTP \($0.value))" }.sorted().joined(separator: ", "))",
+            "* refused, waiting to retry: insulin \(refused.count), carbs \(refusedCarbs.count), glucose \(glucose?.rejected.count ?? 0)",
+            "* insulin kinds refused: \(kindsRefused.isEmpty ? "none" : kindsRefused.joined(separator: ", "))",
             "* Loop history drained: doses \(doseQueryDrained), settings \(settingsQueryDrained), glucose \(glucoseQueryDrained)",
         ]
-        let storageErrors = [storageError, insulinStorageError, carbStorageError, glucoseStorageError, diagnosticStorageError, retiredDataCleanupError].compactMap { $0 }
+        let storageErrors = [storageError, insulinStorageError, carbStorageError, glucoseStorageError, diagnosticStorageError, retiredDataCleanupError].compactMap { $0.map { GlookoClient.redact($0) } }
         if !storageErrors.isEmpty { lines.append("* storage errors: \(storageErrors.joined(separator: "; "))") }
         for child in Mirror(reflecting: statusNow).children {
             guard let label = child.label else { continue }
